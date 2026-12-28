@@ -12,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from ..config import ExperimentConfig
 from ..data.dataset import BrainChunkDataset, load_recording_arrays, split_manifest
@@ -132,14 +133,25 @@ def train_neural_model(
     global_step = 0
     best_r = -1e9
     history: List[Dict[str, Any]] = []
+    val_ram_cache: Dict[str, Dict[str, np.ndarray]] = {}
 
     for epoch in range(1, epochs + 1):
         t0 = time.time()
         model.train()
         ep_loss = ep_r = ep_eff = 0.0
         n_batches = 0
+        k_cur = model.cell_bank.num_alive if hasattr(model, "cell_bank") else 0
 
-        for batch in train_loader:
+        pbar = tqdm(
+            train_loader,
+            total=len(train_loader),
+            desc=f"ep {epoch:02d}/{epochs:02d} [K={k_cur:2d}]",
+            unit="batch",
+            dynamic_ncols=True,
+            mininterval=0.25,
+            leave=False,
+        )
+        for batch in pbar:
             lr_now = _lr_schedule(
                 global_step, total_steps, cfg.training.lr, cfg.training.warmup_ratio, cfg.training.min_lr_ratio
             )
@@ -191,6 +203,13 @@ def train_neural_model(
             ep_eff += stats["eff_loss"]
             n_batches += 1
             global_step += 1
+            pbar.set_postfix(
+                loss=f"{ep_loss / n_batches:.3f}",
+                r=f"{ep_r / n_batches:.3f}",
+                lr=f"{lr_now:.1e}",
+                refresh=False,
+            )
+        pbar.close()
 
         # Online Theorem 1 Pareto Mitosis (Morphogenesis) for SOMA-Brain
         morph_events = []
@@ -223,6 +242,9 @@ def train_neural_model(
             device=device,
             amp_dtype=amp_dtype,
             parcel_tsv=parcel_tsv if parcel_tsv.is_file() else None,
+            ram_cache=val_ram_cache,
+            show_progress=True,
+            progress_desc=f"val {epoch:02d}/{epochs:02d}",
         )
         is_best = val_res["overall_r"] > best_r
         if is_best:

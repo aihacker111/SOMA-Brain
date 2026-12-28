@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+from tqdm import tqdm
 
 from ..config import ALL_SUBJECTS, N_PARCELS
 from ..data.dataset import load_recording_arrays
@@ -252,19 +253,36 @@ def evaluate_model_on_manifest(
     device: torch.device = torch.device("cpu"),
     amp_dtype: Optional[torch.dtype] = None,
     parcel_tsv: Optional[str | Path] = None,
+    ram_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
+    show_progress: bool = False,
+    progress_desc: str = "val",
 ) -> Dict[str, Any]:
     """Predict all validation recordings continuously and score via exact Algonauts 2027 protocol."""
     sub_to_idx = {s: i for i, s in enumerate(subjects)}
     preds_by_sub: Dict[str, Dict[str, np.ndarray]] = {}
     targets_by_sub: Dict[str, Dict[str, np.ndarray]] = {}
 
-    for rec in recordings:
-        if not rec.get("has_fmri", False):
-            continue
+    eval_recs = [r for r in recordings if r.get("has_fmri", False) and r["subject"] in sub_to_idx]
+    iterator = (
+        tqdm(eval_recs, desc=progress_desc, unit="rec", dynamic_ncols=True, mininterval=0.25, leave=False)
+        if show_progress
+        else eval_recs
+    )
+    for rec in iterator:
         sub = rec["subject"]
-        if sub not in sub_to_idx:
-            continue
-        arrays = load_recording_arrays(cache_dir, rec, per_run_zscore=per_run_zscore)
+        rec_key = str(rec["path"])
+        if ram_cache is not None and rec_key in ram_cache:
+            arrays = {
+                k: (v.astype(np.float32) if v.dtype == np.float16 else v)
+                for k, v in ram_cache[rec_key].items()
+            }
+        else:
+            arrays = load_recording_arrays(cache_dir, rec, per_run_zscore=per_run_zscore)
+            if ram_cache is not None:
+                ram_cache[rec_key] = {
+                    k: (v.astype(np.float16) if k in ("vis", "aud", "action_sem", "event_sem") else v)
+                    for k, v in arrays.items()
+                }
         y_pred = predict_recording_continuous(
             model,
             arrays,
