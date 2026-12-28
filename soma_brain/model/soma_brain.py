@@ -84,7 +84,9 @@ class AnatomicalSubjectReadout(nn.Module):
         self.lora_rank = int(lora_rank)
         self.n_hrf_bases = max(1, int(n_hrf_bases))
 
-        self.in_norm = RMSNorm(d_in)
+        # Amplitude-preserving per-channel scale (NEVER per-TR RMSNorm before BOLD readout, which would destroy
+        # quiet-vs-intense BOLD amplitude modulation across time!)
+        self.in_scale = nn.Parameter(torch.ones(d_in))
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
         # Shared universal human brain topography across all subjects
@@ -110,7 +112,7 @@ class AnatomicalSubjectReadout(nn.Module):
             self.hrf_sub_delta = None
 
     def _project_single(self, h_bold: torch.Tensor, subject_idx: torch.Tensor) -> torch.Tensor:
-        h = self.in_norm(h_bold)
+        h = h_bold * self.in_scale.to(h_bold.dtype)
         gamma = 1.0 + 0.5 * torch.tanh(self.sub_film_gamma[subject_idx]).unsqueeze(1)  # (B, 1, D)
         beta = self.sub_film_beta[subject_idx].unsqueeze(1)
         h_mod = self.drop(h * gamma + beta)
@@ -243,6 +245,8 @@ class SOMABrainModel(nn.Module):
         )
         self.cell_readout = CellToTimelineReadout(d_model=d, n_heads=m.n_heads)
         self.cell_feedback_scale = nn.Parameter(torch.tensor(math.log(math.expm1(0.35))))
+        # Balanced initial amplitudes across [h_fast (accumulated cortex), z_cells (unit RMS), _thalamo (direct sensory)]
+        self.stream_out_scales = nn.Parameter(torch.tensor([0.35, 0.50, 1.0]))
         self.neural_out_dim = 3 * d if m.use_thalamocortical_skip else 2 * d
         self.hrf_bank = BiophysicalHRFBank(
             d_in=self.neural_out_dim,
@@ -370,10 +374,13 @@ class SOMABrainModel(nn.Module):
                 )
 
         # Dual-Stream Neural Representation: [Fast Associative | Time-Varying Living Cells | Direct Thalamocortical Skip]
+        s0 = self.stream_out_scales[0].to(dtype)
+        s1 = self.stream_out_scales[1].to(dtype)
+        s2 = self.stream_out_scales[2].to(dtype)
         if self.cfg.model.use_thalamocortical_skip and "_thalamo" in encoded_mods:
-            z_neural = torch.cat([h_fast, z_cells, encoded_mods["_thalamo"]], dim=-1)  # (B, L, 3*D)
+            z_neural = torch.cat([h_fast * s0, z_cells * s1, encoded_mods["_thalamo"] * s2], dim=-1)  # (B, L, 3*D)
         else:
-            z_neural = torch.cat([h_fast, z_cells], dim=-1)  # (B, L, 2*D)
+            z_neural = torch.cat([h_fast * s0, z_cells * s1], dim=-1)  # (B, L, 2*D)
 
         # Biophysical Multi-Basis HRF Convolution -> Per-Parcel & Per-Subject Vascular Mixing -> fMRI BOLD!
         h_bold, new_hrf_tail = self.hrf_bank(
@@ -407,7 +414,12 @@ class SOMABrainModel(nn.Module):
         report = {
             "sensory_encoder": _cnt(self.sensory_encoder),
             "cortex_blocks": _cnt(self.core_layers),
-            "cell_bank_and_readout": _cnt(self.cell_bank) + _cnt(self.cell_readout) + int(self.cell_feedback_scale.numel()),
+            "cell_bank_and_readout": (
+                _cnt(self.cell_bank)
+                + _cnt(self.cell_readout)
+                + int(self.cell_feedback_scale.numel())
+                + int(self.stream_out_scales.numel())
+            ),
             "living_synapses_3wl": _cnt(self.synapse_field),
             "biophysical_hrf": _cnt(self.hrf_bank),
             "anatomical_readout": _cnt(self.readout),

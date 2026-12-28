@@ -13,6 +13,7 @@ independent Modality Dropout (proven critical for OOD generalization in Algonaut
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -26,38 +27,39 @@ MODALITY_ORDER = ("vis", "aud", "motor", "action_sem", "event_sem", "lowlevel")
 
 
 class ModalityBottleneck(nn.Module):
-    """Low-rank projection + RMSNorm + learnable residual gate for one sensory/motor stream."""
+    """Amplitude-preserving low-rank projection + learnable channel scale for one sensory/motor stream.
+
+    Deliberately avoids per-tick RMSNorm on input/output so true temporal intensity contrast (idle vs intense
+    action, dark underground vs bright sky, silence vs loud SFX) flows intact into the Biophysical HRF!
+    """
 
     def __init__(self, in_dim: int, d_model: int, hidden_dim: Optional[int] = None, dropout: float = 0.05) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
-        self.in_norm = RMSNorm(in_dim)
-        if hidden_dim is not None and hidden_dim < in_dim and hidden_dim < d_model:
+        if hidden_dim is not None and (hidden_dim < in_dim or in_dim < d_model):
+            lin1 = nn.Linear(in_dim, hidden_dim, bias=True)
+            lin2 = nn.Linear(hidden_dim, d_model, bias=False)
+            nn.init.normal_(lin1.weight, std=math.sqrt(2.0) / math.sqrt(in_dim))
+            nn.init.zeros_(lin1.bias)
+            nn.init.normal_(lin2.weight, std=1.0 / math.sqrt(hidden_dim))
             self.proj = nn.Sequential(
-                nn.Linear(in_dim, hidden_dim, bias=False),
-                RMSNorm(hidden_dim),
+                nn.Dropout(dropout * 0.5),
+                lin1,
                 nn.SiLU(),
                 nn.Dropout(dropout),
-                nn.Linear(hidden_dim, d_model, bias=False),
-            )
-        elif hidden_dim is not None and in_dim < d_model:
-            self.proj = nn.Sequential(
-                nn.Linear(in_dim, hidden_dim, bias=False),
-                RMSNorm(hidden_dim),
-                nn.SiLU(),
-                nn.Dropout(dropout),
-                nn.Linear(hidden_dim, d_model, bias=False),
+                lin2,
             )
         else:
+            lin = nn.Linear(in_dim, d_model, bias=False)
+            nn.init.normal_(lin.weight, std=1.0 / math.sqrt(in_dim))
             self.proj = nn.Sequential(
                 nn.Dropout(dropout),
-                nn.Linear(in_dim, d_model, bias=False),
+                lin,
             )
-        self.out_norm = RMSNorm(d_model)
         self.scale = nn.Parameter(torch.tensor(0.5))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.out_norm(self.proj(self.in_norm(x))) * F.softplus(self.scale).to(x.dtype)
+        return self.proj(x) * F.softplus(self.scale).to(x.dtype)
 
 
 class MultimodalSensoryEncoder(nn.Module):
@@ -107,13 +109,12 @@ class MultimodalSensoryEncoder(nn.Module):
         self.missing_tokens = nn.ParameterDict(
             {k: nn.Parameter(torch.zeros(1, 1, d_model)) for k in MODALITY_ORDER}
         )
-        # Lightweight gated cross-modal fusion
+        # Lightweight amplitude-preserving gated cross-modal fusion
         self.fuse_norm = RMSNorm(d_model)
         self.fuse_gate = nn.Linear(d_model, d_model, bias=True)
         self.fuse_proj = nn.Linear(d_model, d_model, bias=False)
         nn.init.zeros_(self.fuse_gate.weight)
         nn.init.constant_(self.fuse_gate.bias, 1.0)
-        self.out_norm = RMSNorm(d_model)
 
         # Dual-Stream Thalamocortical Direct Pathway: strictly segregated non-overlapping sensory/motor channels
         # bypassing the 256-d associative attention bottleneck directly into multi-basis HRF -> V1/A1/M1 readout!
@@ -136,11 +137,13 @@ class MultimodalSensoryEncoder(nn.Module):
             self.thalamo_projs = nn.ModuleDict(
                 {name: nn.Linear(d_model, dim_m, bias=False) for name, dim_m in self._thalamo_dims.items()}
             )
-            self.thalamo_norm = RMSNorm(d_model)
+            for lin_t in self.thalamo_projs.values():
+                nn.init.normal_(lin_t.weight, std=1.0 / math.sqrt(d_model))
+            self.thalamo_scale = nn.Parameter(torch.ones(d_model))
         else:
             self._thalamo_dims = {}
             self.thalamo_projs = None
-            self.thalamo_norm = None
+            self.thalamo_scale = None
 
     def forward(
         self,
@@ -210,9 +213,9 @@ class MultimodalSensoryEncoder(nn.Module):
                     blink_mask[bi, t_c : t_c + cut_len, :] = 0.0
             fused = fused * blink_mask
 
-        if self.thalamo_projs is not None and self.thalamo_norm is not None:
-            encoded["_thalamo"] = self.thalamo_norm(torch.cat(thalamo_parts, dim=-1))
+        if self.thalamo_projs is not None and self.thalamo_scale is not None:
+            encoded["_thalamo"] = torch.cat(thalamo_parts, dim=-1) * self.thalamo_scale.to(dtype)
 
         fused_n = self.fuse_norm(fused)
         fused = fused + self.fuse_proj(fused_n) * torch.sigmoid(self.fuse_gate(fused_n))
-        return self.out_norm(fused), encoded
+        return fused, encoded

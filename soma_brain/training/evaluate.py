@@ -254,6 +254,7 @@ def evaluate_model_on_manifest(
     amp_dtype: Optional[torch.dtype] = None,
     parcel_tsv: Optional[str | Path] = None,
     ram_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
+    game_stats: Optional[Dict[str, Dict[str, Any]]] = None,
     show_progress: bool = False,
     progress_desc: str = "val",
 ) -> Dict[str, Any]:
@@ -277,7 +278,9 @@ def evaluate_model_on_manifest(
                 for k, v in ram_cache[rec_key].items()
             }
         else:
-            arrays = load_recording_arrays(cache_dir, rec, per_run_zscore=per_run_zscore)
+            arrays = load_recording_arrays(
+                cache_dir, rec, per_run_zscore=per_run_zscore, game_stats=game_stats
+            )
             if ram_cache is not None:
                 ram_cache[rec_key] = {
                     k: (v.astype(np.float16) if k in ("vis", "aud", "action_sem", "event_sem") else v)

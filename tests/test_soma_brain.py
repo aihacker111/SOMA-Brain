@@ -334,3 +334,15 @@ def test_v2_streaming_cells_context_padding_and_k1_conflict_mitosis() -> None:
         bank.conflict_ema.fill_(0.03)
     ev_halt = bank.pareto_mitosis(max_splits=1, eps_noise=1e-3, min_age=100, conflict_thresh=0.12)
     assert len(ev_halt) == 0 and bank.num_alive == 8, "Mitosis failed to halt autonomously when conflict < threshold!"
+
+    # 4. Verify amplitude-preserving encoder & readout: 3x stronger stimulus MUST produce significantly stronger output!
+    model.eval()
+    sub_idx = torch.tensor([0], dtype=torch.long)
+    s_base = _make_dummy_streams(cfg, bsz=1, n_trs=10)
+    s_loud = {k: v * 3.0 for k, v in s_base.items()}
+    with torch.no_grad():
+        y_b = model(s_base, sub_idx, return_aux=False).fmri_pred
+        y_l = model(s_loud, sub_idx, return_aux=False).fmri_pred
+    assert float(y_l.std()) > 1.5 * float(y_b.std()), (
+        f"Amplitude preservation broken: base_std={float(y_b.std()):.4f}, loud_std={float(y_l.std()):.4f}"
+    )

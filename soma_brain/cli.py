@@ -11,7 +11,11 @@ from typing import Dict
 import torch
 
 from .config import ALL_SUBJECTS, load_config
-from .data.dataset import generate_synthetic_algonauts_cache, load_recording_arrays
+from .data.dataset import (
+    generate_synthetic_algonauts_cache,
+    load_recording_arrays,
+    resolve_eval_game_stats,
+)
 from .encoders.extract_features import run_feature_extraction
 from .training.evaluate import (
     ensemble_predictions_by_parcel,
@@ -104,11 +108,20 @@ def cmd_pack_submission(args: argparse.Namespace) -> None:
 
     sub_to_idx = {s: i for i, s in enumerate(cfg.data.subjects)}
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else None
+    test_game_stats = (
+        resolve_eval_game_stats(
+            args.cache_dir, test_recs, base_stats=ckpt.get("game_stats"), show_progress=True
+        )
+        if cfg.features.per_run_zscore
+        else None
+    )
     preds_by_sub: Dict[str, Dict[str, object]] = {}
     from tqdm import tqdm
 
     for rec in tqdm(test_recs, desc=f"predict[{args.test_game}]", unit="rec", dynamic_ncols=True):
-        arrs = load_recording_arrays(args.cache_dir, rec, per_run_zscore=cfg.features.per_run_zscore)
+        arrs = load_recording_arrays(
+            args.cache_dir, rec, per_run_zscore=cfg.features.per_run_zscore, game_stats=test_game_stats
+        )
         pred = predict_recording_continuous(
             model,
             arrs,
@@ -157,11 +170,20 @@ def cmd_ensemble_submit(args: argparse.Namespace) -> None:
         test_recs = [r for r in manifest["recordings"] if r["game"] == args.test_game]
         sub_to_idx = {s: i for i, s in enumerate(cfg.data.subjects)}
         amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else None
+        test_game_stats = (
+            resolve_eval_game_stats(
+                cache_p, test_recs, base_stats=ckpt.get("game_stats"), show_progress=True
+            )
+            if cfg.features.per_run_zscore
+            else None
+        )
         preds_m: Dict[str, Dict[str, object]] = {}
         from tqdm import tqdm
 
         for rec in tqdm(test_recs, desc=f"ensemble[{Path(ckpt_p).parent.name}]", unit="rec", dynamic_ncols=True):
-            arrs = load_recording_arrays(cache_p, rec, per_run_zscore=cfg.features.per_run_zscore)
+            arrs = load_recording_arrays(
+                cache_p, rec, per_run_zscore=cfg.features.per_run_zscore, game_stats=test_game_stats
+            )
             pred = predict_recording_continuous(
                 model,
                 arrs,

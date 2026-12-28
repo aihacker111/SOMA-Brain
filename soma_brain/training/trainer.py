@@ -15,7 +15,12 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from ..config import ExperimentConfig
-from ..data.dataset import BrainChunkDataset, load_recording_arrays, split_manifest
+from ..data.dataset import (
+    BrainChunkDataset,
+    load_recording_arrays,
+    resolve_eval_game_stats,
+    split_manifest,
+)
 from ..encoders.modality_fusion import MODALITY_ORDER
 from ..model.baselines import (
     PerParcelBandedRidge,
@@ -87,6 +92,7 @@ def train_neural_model(
     if not train_recs or not val_recs:
         raise RuntimeError(f"Empty split {split_name!r}: train={len(train_recs)}, val={len(val_recs)}")
 
+    preload_workers = 8 if len(train_recs) >= 50 else 0
     train_ds = BrainChunkDataset(
         cache_dir=cache_dir,
         recordings=train_recs,
@@ -98,6 +104,16 @@ def train_neural_model(
         random_crop=True,
         ctx_past_trs=cfg.data.ctx_past_trs,
         ctx_future_trs=cfg.data.ctx_future_trs,
+        preload_workers=preload_workers,
+    )
+    train_game_stats = train_ds.game_stats
+    if train_game_stats is None and cfg.features.per_run_zscore:
+        train_game_stats = resolve_eval_game_stats(cache_dir, train_recs, base_stats=None, show_progress=False)
+        train_ds.game_stats = train_game_stats
+    val_game_stats = (
+        resolve_eval_game_stats(cache_dir, val_recs, base_stats=train_game_stats, show_progress=(len(val_recs) >= 50))
+        if cfg.features.per_run_zscore
+        else None
     )
     bs = int(batch_size_override or cfg.training.batch_size)
     epochs = int(epochs_override or cfg.training.epochs)
@@ -279,6 +295,7 @@ def train_neural_model(
             amp_dtype=amp_dtype,
             parcel_tsv=parcel_tsv if parcel_tsv.is_file() else None,
             ram_cache=val_ram_cache,
+            game_stats=val_game_stats,
             show_progress=True,
             progress_desc=f"val {epoch:02d}/{epochs:02d}",
         )
@@ -295,6 +312,7 @@ def train_neural_model(
                     "val_region_r": val_res["region_r"],
                     "val_parcel_r": val_res["parcel_r"],
                     "param_budget": budget,
+                    "game_stats": train_game_stats,
                 },
                 out_root / "best.pt",
             )
