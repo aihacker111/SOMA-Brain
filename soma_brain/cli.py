@@ -54,8 +54,10 @@ def cmd_extract(args: argparse.Namespace) -> None:
         vis_dim=args.vis_dim,
         aud_dim=args.aud_dim,
         sub_steps_per_tr=args.sub_steps_per_tr,
+        vis_stride_ticks=args.vis_stride_ticks,
         device=args.device,
         extract_batch_size=args.extract_batch_size,
+        num_cpu_workers=args.num_cpu_workers,
         max_recordings_per_game=args.max_recordings,
     )
     print(f"[extract] Done! Saved feature manifest -> {manifest_path}")
@@ -247,8 +249,10 @@ def main() -> None:
     p_ext.add_argument("--vis-dim", type=int, default=1024)
     p_ext.add_argument("--aud-dim", type=int, default=1024)
     p_ext.add_argument("--sub-steps-per-tr", type=int, default=3)
+    p_ext.add_argument("--vis-stride-ticks", type=int, default=3, help="3 = 1 V-JEPA-2 tubelet/TR (3x faster, 4.5x above BOLD Nyquist!)")
     p_ext.add_argument("--device", type=str, default="cuda")
     p_ext.add_argument("--extract-batch-size", type=int, default=32)
+    p_ext.add_argument("--num-cpu-workers", type=int, default=4)
     p_ext.add_argument("--max-recordings", type=int, default=0)
     p_ext.set_defaults(func=cmd_extract)
 

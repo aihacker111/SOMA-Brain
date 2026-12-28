@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -213,7 +214,7 @@ def extract_motor_and_semantic_subticks(
     event_phi: np.ndarray,
     sub_steps_per_tr: int = 3,
     tr: float = TR_SECONDS,
-    sampling_rate: int = 100,
+    sampling_rate: int = 20,
     events_cache: Optional[Dict[str, Tuple[pd.DataFrame, pd.Series]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute `(motor [L, 16], action_sem [L, 384], event_sem [L, 385])` at `sub_steps_per_tr` per TR.
@@ -429,6 +430,65 @@ def compute_retinotopic_video_features(chunk: np.ndarray) -> np.ndarray:
     return np.concatenate([z_feats.reshape(-1), contrasts], axis=0)
 
 
+def _load_hf_model_fast(model_cls: Any, model_id: str, device: str) -> Any:
+    """Load HF Transformer in bfloat16 with fused SDPA/FlashAttention enabled when supported."""
+    import torch
+
+    if "cuda" in device:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+    try:
+        return model_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa").eval().to(device)
+    except Exception:
+        return model_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16).eval().to(device)
+
+
+def decode_media_once(
+    video_path: str | Path,
+    audio_sr: int = 16000,
+    target_fps: float = 12.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Decode video (~12fps) AND mono audio in ONE single PyAV pass (eliminates double .mp4 open!)."""
+    import av
+
+    frames: List[np.ndarray] = []
+    times: List[float] = []
+    audio_chunks: List[np.ndarray] = []
+
+    container = av.open(str(video_path))
+    v_stream = container.streams.video[0]
+    v_stream.thread_type = "AUTO"
+    fps_est = float(v_stream.average_rate) if v_stream.average_rate is not None else 60.0
+    frame_stride = max(1, int(round(fps_est / target_fps)))
+
+    has_audio = len(container.streams.audio) > 0
+    a_stream = container.streams.audio[0] if has_audio else None
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=audio_sr) if has_audio else None
+
+    streams_to_demux = [v_stream, a_stream] if a_stream is not None else [v_stream]
+    v_idx = 0
+    for packet in container.demux(streams_to_demux):
+        if packet.dts is None:
+            continue
+        if packet.stream.type == "video":
+            for frame in packet.decode():
+                if (v_idx % frame_stride) == 0:
+                    frames.append(frame.to_ndarray(format="rgb24"))
+                    ts = float(frame.pts * v_stream.time_base) if frame.pts is not None else (v_idx / max(fps_est, 1.0))
+                    times.append(ts)
+                v_idx += 1
+        elif packet.stream.type == "audio" and resampler is not None:
+            for frame in packet.decode():
+                for rf in resampler.resample(frame):
+                    audio_chunks.append(rf.to_ndarray().reshape(-1))
+    container.close()
+
+    frames_arr = np.asarray(frames, dtype=np.uint8) if frames else np.zeros((0, 1, 1, 3), dtype=np.uint8)
+    times_arr = np.asarray(times, dtype=np.float64) if times else np.zeros((0,), dtype=np.float64)
+    wav_arr = np.concatenate(audio_chunks, axis=0).astype(np.float32) if audio_chunks else np.zeros((0,), dtype=np.float32)
+    return frames_arr, times_arr, wav_arr
+
+
 class VideoFeatureExtractor:
     """Pluggable batched frozen video backbone (`vjepa2`, `dinov3`, `dinov2`, `slow_r50`, or `pixel_stats`)."""
 
@@ -445,12 +505,14 @@ class VideoFeatureExtractor:
         device: str = "cuda",
         batch_size: int = 32,
         model_id: Optional[str] = None,
+        vis_stride_ticks: int = 3,
     ) -> None:
         self.backbone = backbone
         self.out_dim = int(out_dim)
         self.device = device
         self.batch_size = max(1, int(batch_size))
         self.model_id = model_id or self.DEFAULT_MODEL_IDS.get(backbone)
+        self.vis_stride_ticks = max(1, int(vis_stride_ticks))
         self.model: Any = None
         self.processor: Any = None
         self._proj_matrix: Optional[np.ndarray] = None
@@ -466,13 +528,13 @@ class VideoFeatureExtractor:
 
             mid = str(self.model_id)
             self.processor = AutoVideoProcessor.from_pretrained(mid)
-            self.model = AutoModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+            self.model = _load_hf_model_fast(AutoModel, mid, self.device)
         elif self.backbone in ("dinov3", "dinov2"):
             from transformers import AutoImageProcessor, AutoModel
 
             mid = str(self.model_id)
             self.processor = AutoImageProcessor.from_pretrained(mid)
-            self.model = AutoModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+            self.model = _load_hf_model_fast(AutoModel, mid, self.device)
         elif self.backbone == "slow_r50":
             from torchvision.models.feature_extraction import create_feature_extractor
 
@@ -494,51 +556,42 @@ class VideoFeatureExtractor:
             self._proj_matrix = (rng.standard_normal((in_d, self.out_dim)) / np.sqrt(in_d)).astype(np.float32)
         return (arr @ self._proj_matrix).astype(np.float32)
 
-    def extract_recording(
+    def extract_from_decoded(
         self,
-        video_path: str | Path,
+        frames_arr: np.ndarray,
+        times_arr: np.ndarray,
         recording: Dict[str, Any],
         sub_steps_per_tr: int = 3,
         tr: float = TR_SECONDS,
+        precomputed_retino: Optional[np.ndarray] = None,
+        precomputed_chunks: Optional[List[np.ndarray]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Return `(vis_emb [L, vis_dim], retino_feats [L, 52])` in one single video decode pass!"""
-        import av
+        """Run batched GPU video feature extraction from pre-decoded RGB frames."""
         import torch
 
         n_ticks = recording["n_trs"] * sub_steps_per_tr
         dt = tr / float(sub_steps_per_tr)
         t0 = float(recording["first_tr_in_video"])
 
-        container = av.open(str(video_path))
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        # Subsample during decode to ~12 fps (5x faster CPU decode + retinotopy on 60fps retro videos, OOD FPS-safe!)
-        fps_est = float(stream.average_rate) if stream.average_rate is not None else 60.0
-        frame_stride = max(1, int(round(fps_est / 12.0)))
-        frames, times = [], []
-        for f_idx, frame in enumerate(container.decode(video=0)):
-            if (f_idx % frame_stride) != 0:
-                continue
-            frames.append(frame.to_ndarray(format="rgb24"))
-            times.append(float(frame.pts * stream.time_base))
-        container.close()
-        if not frames:
+        if frames_arr.shape[0] == 0:
             return np.zeros((n_ticks, self.out_dim), dtype=np.float32), np.zeros((n_ticks, 52), dtype=np.float32)
-        frames_arr = np.asarray(frames, dtype=np.uint8)
-        times_arr = np.asarray(times, dtype=np.float64)
 
-        tick_chunks: List[np.ndarray] = []
-        retino_list: List[np.ndarray] = []
-        for tick in range(n_ticks):
-            s = t0 + tick * dt
-            e = s + dt
-            idx = np.where((times_arr >= s) & (times_arr < e))[0]
-            if idx.size == 0:
-                idx = np.array([int(np.argmin(np.abs(times_arr - s)))])
-            ch = frames_arr[idx]
-            tick_chunks.append(ch)
-            retino_list.append(compute_retinotopic_video_features(ch))
-        retino_arr = np.asarray(retino_list, dtype=np.float32)
+        if precomputed_chunks is not None and precomputed_retino is not None:
+            tick_chunks = precomputed_chunks
+            retino_arr = precomputed_retino
+        else:
+            tick_chunks = []
+            retino_list: List[np.ndarray] = []
+            for tick in range(n_ticks):
+                s = t0 + tick * dt
+                e = s + dt
+                idx = np.where((times_arr >= s) & (times_arr < e))[0]
+                if idx.size == 0:
+                    idx = np.array([int(np.argmin(np.abs(times_arr - s)))])
+                ch = frames_arr[idx]
+                tick_chunks.append(ch)
+                retino_list.append(compute_retinotopic_video_features(ch))
+            retino_arr = np.asarray(retino_list, dtype=np.float32)
 
         raw_feats: List[np.ndarray] = []
         dev_type = "cuda" if "cuda" in self.device else "cpu"
@@ -555,9 +608,16 @@ class VideoFeatureExtractor:
             return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
 
         if self.backbone == "vjepa2":
-            # TURBO TEMPORAL SLICING: pack 8 consecutive ticks (~4.0s) into ONE 16-frame V-JEPA-2 clip!
-            # Tubelet size = 2 -> exact T_tube = 8 temporal slices (1 per sub-tick), GPU-resized directly (5-8x faster
-            # AND gives V-JEPA-2 continuous 4-second motion context instead of isolated 0.5s snippets!).
+            # MAX-TURBO V-JEPA-2: sample 1 temporal tubelet per `vis_stride_ticks` (default 3 = 1/TR = 0.67 Hz,
+            # 4.5x above fMRI BOLD Nyquist!) packing 8 steps (= 8 TRs = 12s continuous motion!) into ONE 16-frame clip,
+            # then smoothly interpolate back to exact `n_ticks` (retino/motor/audio remain full 3 ticks/TR!).
+            stride = self.vis_stride_ticks
+            step_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+            for s0 in range(0, n_ticks, stride):
+                g_chunks = tick_chunks[s0 : min(n_ticks, s0 + stride)]
+                step_pairs.append((g_chunks[0][0], g_chunks[-1][-1]))
+            n_steps = len(step_pairs)
+
             ticks_per_clip = 8
             img_size = int(getattr(getattr(self.model, "config", None), "crop_size", 256))
             patch_size = int(getattr(getattr(self.model, "config", None), "patch_size", 16))
@@ -567,26 +627,20 @@ class VideoFeatureExtractor:
 
             clip_tensors: List[torch.Tensor] = []
             clip_valid_lens: List[int] = []
-            for c0 in range(0, n_ticks, ticks_per_clip):
-                c_ticks = tick_chunks[c0 : c0 + ticks_per_clip]
-                valid_k = len(c_ticks)
-                # Pick 2 frames per tick (early + late within each ~0.5s tick -> exact 1 tubelet per tick!)
-                picked = []
-                for ch in c_ticks:
-                    picked.append(ch[0])
-                    picked.append(ch[-1])
+            for c0 in range(0, n_steps, ticks_per_clip):
+                c_pairs = step_pairs[c0 : c0 + ticks_per_clip]
+                valid_k = len(c_pairs)
+                picked = [f for pair in c_pairs for f in pair]
                 while len(picked) < ticks_per_clip * 2:
                     picked.append(picked[-1])
-                # (16, H, W, 3) -> GPU tensor (16, 3, H, W)
-                clip_np = np.stack(picked, axis=0)
-                clip_tensors.append(torch.from_numpy(clip_np))
+                clip_tensors.append(torch.from_numpy(np.stack(picked, axis=0)))
                 clip_valid_lens.append(valid_k)
 
-            clip_bs = max(1, self.batch_size // 2)  # 16 clips x 16 frames = 128 ticks per GPU forward!
+            clip_bs = max(1, self.batch_size // 2)
+            step_vecs_list: List[np.ndarray] = []
             for b0 in range(0, len(clip_tensors), clip_bs):
                 b_clips = torch.stack(clip_tensors[b0 : b0 + clip_bs], dim=0).to(self.device, non_blocking=True)
                 b_n, t_f, h0, w0, _ = b_clips.shape
-                # Fast GPU resize + normalize directly to (B, T, 3, 256, 256)
                 x = b_clips.permute(0, 1, 4, 2, 3).reshape(b_n * t_f, 3, h0, w0).float() / 255.0
                 if h0 != img_size or w0 != img_size:
                     x = torch.nn.functional.interpolate(x, size=(img_size, img_size), mode="bilinear", align_corners=False)
@@ -596,30 +650,42 @@ class VideoFeatureExtractor:
                 with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
                     out = self.model(pixel_values_videos=x, output_hidden_states=True)
                     hs = out.hidden_states
-                    h_mid = hs[len(hs) // 2].float()
-                    h_late = hs[-1].float()
-                    h_mix = 0.5 * h_mid + 0.5 * h_late  # (B, T_tube * n_spatial, D)
+                    h_mix = 0.5 * hs[len(hs) // 2].float() + 0.5 * hs[-1].float()
                     t_tube = h_mix.shape[1] // n_spatial
                     if t_tube * n_spatial == h_mix.shape[1] and t_tube == ticks_per_clip:
                         tick_vecs = h_mix.reshape(b_n, t_tube, n_spatial, -1).mean(dim=2).cpu().numpy()
                     else:
-                        # Safe fallback if custom model_id uses a different tubelet_size
-                        pooled = h_mix.mean(dim=1, keepdim=True).expand(b_n, ticks_per_clip, -1).cpu().numpy()
-                        tick_vecs = pooled
+                        tick_vecs = h_mix.mean(dim=1, keepdim=True).expand(b_n, ticks_per_clip, -1).cpu().numpy()
                 for bi, vk in enumerate(clip_valid_lens[b0 : b0 + clip_bs]):
-                    raw_feats.extend(tick_vecs[bi, :vk])
+                    step_vecs_list.extend(tick_vecs[bi, :vk])
 
-            return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
+            vis_steps = np.asarray(step_vecs_list, dtype=np.float32)  # (n_steps, D)
+            if stride > 1 and vis_steps.shape[0] != n_ticks:
+                vt = torch.from_numpy(vis_steps).transpose(0, 1).unsqueeze(0)  # (1, D, n_steps)
+                vis_full = (
+                    torch.nn.functional.interpolate(vt, size=n_ticks, mode="linear", align_corners=False)
+                    .squeeze(0)
+                    .transpose(0, 1)
+                    .numpy()
+                )
+            else:
+                vis_full = vis_steps[:n_ticks]
+            return self._project_dim(vis_full), retino_arr
 
-        bs = self.batch_size
-        for b0 in range(0, n_ticks, bs):
-            batch_chunks = tick_chunks[b0 : b0 + bs]
-            if self.backbone in ("dinov3", "dinov2"):
-                # GPU fast resize (2 keyframes per tick -> batched multi-layer CLS)
-                img_size = 224
-                im_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
-                im_std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
-                imgs_np = np.stack([f for ch in batch_chunks for f in (ch[0], ch[-1])], axis=0)
+        if self.backbone in ("dinov3", "dinov2"):
+            stride = self.vis_stride_ticks
+            step_pairs = [
+                (tick_chunks[s0][0], tick_chunks[min(n_ticks, s0 + stride) - 1][-1])
+                for s0 in range(0, n_ticks, stride)
+            ]
+            img_size = 224
+            im_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
+            im_std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
+            bs = self.batch_size
+            step_vecs_list = []
+            for b0 in range(0, len(step_pairs), bs):
+                b_pairs = step_pairs[b0 : b0 + bs]
+                imgs_np = np.stack([f for pair in b_pairs for f in pair], axis=0)
                 x = torch.from_numpy(imgs_np).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
                 if x.shape[-2] != img_size or x.shape[-1] != img_size:
                     x = torch.nn.functional.interpolate(x, size=(img_size, img_size), mode="bilinear", align_corners=False)
@@ -630,9 +696,25 @@ class VideoFeatureExtractor:
                     f_early = hs[len(hs) // 3][:, 0].float()
                     f_mid = hs[(2 * len(hs)) // 3][:, 0].float()
                     f_late = hs[-1][:, 0].float()
-                    feats = (0.33 * f_early + 0.33 * f_mid + 0.34 * f_late).reshape(len(batch_chunks), 2, -1).mean(dim=1)
-                raw_feats.extend(feats.cpu().numpy())
-            elif self.backbone == "slow_r50":
+                    feats = (0.33 * f_early + 0.33 * f_mid + 0.34 * f_late).reshape(len(b_pairs), 2, -1).mean(dim=1)
+                step_vecs_list.extend(feats.cpu().numpy())
+            vis_steps = np.asarray(step_vecs_list, dtype=np.float32)
+            if stride > 1 and vis_steps.shape[0] != n_ticks:
+                vt = torch.from_numpy(vis_steps).transpose(0, 1).unsqueeze(0)
+                vis_full = (
+                    torch.nn.functional.interpolate(vt, size=n_ticks, mode="linear", align_corners=False)
+                    .squeeze(0)
+                    .transpose(0, 1)
+                    .numpy()
+                )
+            else:
+                vis_full = vis_steps[:n_ticks]
+            return self._project_dim(vis_full), retino_arr
+
+        bs = self.batch_size
+        for b0 in range(0, n_ticks, bs):
+            batch_chunks = tick_chunks[b0 : b0 + bs]
+            if self.backbone == "slow_r50":
                 mean = torch.tensor([0.45, 0.45, 0.45]).view(1, 3, 1, 1, 1)
                 std = torch.tensor([0.225, 0.225, 0.225]).view(1, 3, 1, 1, 1)
                 tensors = []
@@ -649,6 +731,17 @@ class VideoFeatureExtractor:
                 raw_feats.extend(feats.cpu().numpy())
 
         return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
+
+    def extract_recording(
+        self,
+        video_path: str | Path,
+        recording: Dict[str, Any],
+        sub_steps_per_tr: int = 3,
+        tr: float = TR_SECONDS,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Convenience wrapper decoding video + extracting features."""
+        frames_arr, times_arr, _ = decode_media_once(video_path)
+        return self.extract_from_decoded(frames_arr, times_arr, recording, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
 
 
 class AudioFeatureExtractor:
@@ -684,26 +777,23 @@ class AudioFeatureExtractor:
         self._proj_matrix: Optional[np.ndarray] = None
 
         if self.backbone == "wav2vec2_bert":
-            import torch
             from transformers import AutoFeatureExtractor, Wav2Vec2BertModel
 
             mid = str(self.model_id)
             self.processor = AutoFeatureExtractor.from_pretrained(mid)
-            self.model = Wav2Vec2BertModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+            self.model = _load_hf_model_fast(Wav2Vec2BertModel, mid, self.device)
         elif self.backbone == "ast":
-            import torch
             from transformers import ASTModel, AutoFeatureExtractor
 
             mid = str(self.model_id)
             self.processor = AutoFeatureExtractor.from_pretrained(mid)
-            self.model = ASTModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+            self.model = _load_hf_model_fast(ASTModel, mid, self.device)
         elif self.backbone == "clap":
-            import torch
             from transformers import AutoFeatureExtractor, ClapAudioModel
 
             mid = str(self.model_id)
             self.processor = AutoFeatureExtractor.from_pretrained(mid)
-            self.model = ClapAudioModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+            self.model = _load_hf_model_fast(ClapAudioModel, mid, self.device)
         elif self.backbone != "mfcc_mel":
             raise ValueError(f"Unsupported audio backbone={self.backbone!r}")
 
@@ -720,36 +810,20 @@ class AudioFeatureExtractor:
             self._proj_matrix = (rng.standard_normal((in_d, self.out_dim)) / np.sqrt(in_d)).astype(np.float32)
         return (arr @ self._proj_matrix).astype(np.float32)
 
-    def extract_recording(
+    def extract_from_waveform(
         self,
-        video_path: str | Path,
+        wav: np.ndarray,
         recording: Dict[str, Any],
         sub_steps_per_tr: int = 3,
         tr: float = TR_SECONDS,
     ) -> np.ndarray:
-        import av
-
+        """Run batched GPU audio feature extraction from a pre-decoded mono waveform."""
         n_ticks = recording["n_trs"] * sub_steps_per_tr
         dt = tr / float(sub_steps_per_tr)
         t0 = float(recording["first_tr_in_video"])
-
-        # Decode mono audio via PyAV at exact backbone target sample rate (16 kHz for w2v/AST, 48 kHz for CLAP!)
         sr = self.target_sr
-        samples: List[np.ndarray] = []
-        try:
-            container = av.open(str(video_path))
-            if len(container.streams.audio) > 0:
-                resampler = av.AudioResampler(format="flt", layout="mono", rate=sr)
-                for frame in container.decode(audio=0):
-                    for rf in resampler.resample(frame):
-                        samples.append(rf.to_ndarray().reshape(-1))
-            container.close()
-        except Exception:
+        if wav.size == 0:
             return np.zeros((n_ticks, self.out_dim), dtype=np.float32)
-
-        if not samples:
-            return np.zeros((n_ticks, self.out_dim), dtype=np.float32)
-        wav = np.concatenate(samples, axis=0).astype(np.float32)
 
         raw_feats: List[np.ndarray] = []
         if self.backbone == "ast" and self.model is not None:
@@ -862,6 +936,75 @@ class AudioFeatureExtractor:
             raw_feats.append(feat)
         return self._project_dim(np.asarray(raw_feats, dtype=np.float32))
 
+    def extract_recording(
+        self,
+        video_path: str | Path,
+        recording: Dict[str, Any],
+        sub_steps_per_tr: int = 3,
+        tr: float = TR_SECONDS,
+    ) -> np.ndarray:
+        _, _, wav = decode_media_once(video_path, audio_sr=self.target_sr)
+        return self.extract_from_waveform(wav, recording, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
+
+
+def _cpu_prepare_recording(
+    rec: Dict[str, Any],
+    action_types: List[str],
+    action_phi: np.ndarray,
+    event_types: List[str],
+    event_phi: np.ndarray,
+    audio_sr: int,
+    sub_steps_per_tr: int,
+    tr: float,
+    events_cache: Dict[str, Tuple[pd.DataFrame, pd.Series]],
+) -> Dict[str, Any]:
+    """Background CPU worker: single-pass PyAV decode + retinotopy + motor/events + official lowlevel."""
+    frames_arr, times_arr, wav_arr = decode_media_once(rec["video_path"], audio_sr=audio_sr)
+    n_ticks = rec["n_trs"] * sub_steps_per_tr
+    dt = tr / float(sub_steps_per_tr)
+    t0 = float(rec["first_tr_in_video"])
+
+    tick_chunks: List[np.ndarray] = []
+    if frames_arr.shape[0] > 0:
+        retino_list: List[np.ndarray] = []
+        for tick in range(n_ticks):
+            s = t0 + tick * dt
+            e = s + dt
+            idx = np.where((times_arr >= s) & (times_arr < e))[0]
+            if idx.size == 0:
+                idx = np.array([int(np.argmin(np.abs(times_arr - s)))])
+            ch = frames_arr[idx]
+            tick_chunks.append(ch)
+            retino_list.append(compute_retinotopic_video_features(ch))
+        retino_arr = np.asarray(retino_list, dtype=np.float32)
+    else:
+        retino_arr = np.zeros((n_ticks, 52), dtype=np.float32)
+
+    motor, action_sem, event_sem = extract_motor_and_semantic_subticks(
+        rec,
+        action_types,
+        action_phi,
+        event_types,
+        event_phi,
+        sub_steps_per_tr=sub_steps_per_tr,
+        tr=tr,
+        events_cache=events_cache,
+    )
+    ll_official = extract_lowlevel_subticks(rec["lowlevel_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
+    lowlevel = np.concatenate([ll_official, retino_arr], axis=1).astype(np.float32)
+    return {
+        "rec": rec,
+        "frames_arr": frames_arr,
+        "times_arr": times_arr,
+        "wav_arr": wav_arr,
+        "tick_chunks": tick_chunks,
+        "retino_arr": retino_arr,
+        "motor": motor,
+        "action_sem": action_sem,
+        "event_sem": event_sem,
+        "lowlevel": lowlevel,
+    }
+
 
 def run_feature_extraction(
     data_dir: str | Path,
@@ -869,19 +1012,21 @@ def run_feature_extraction(
     games: List[str],
     subjects: Optional[List[str]] = None,
     video_backbone: str = "vjepa2",
-    audio_backbone: str = "wav2vec2_bert",
+    audio_backbone: str = "ast",
     video_model_id: Optional[str] = None,
     audio_model_id: Optional[str] = None,
     text_backend: str = "minilm",
     vis_dim: int = 1024,
     aud_dim: int = 1024,
     sub_steps_per_tr: int = 3,
+    vis_stride_ticks: int = 3,
     tr: float = TR_SECONDS,
     device: str = "cuda",
     extract_batch_size: int = 32,
+    num_cpu_workers: int = 4,
     max_recordings_per_game: int = 0,
 ) -> Path:
-    """Extract and cache aligned multimodal `.npz` recordings + manifest for fast SOMA-Brain training."""
+    """Pipelined GPU+CPU extraction: 4 CPU threads prefetch & decode media while RTX 3090 runs SDPA backbones!"""
     import h5py
 
     cache_root = Path(cache_dir)
@@ -893,7 +1038,12 @@ def run_feature_extraction(
     event_phi = encode_text_descriptions([event_descs[e] for e in event_types], dim=384, backend=text_backend)
 
     vis_ext = VideoFeatureExtractor(
-        backbone=video_backbone, out_dim=vis_dim, device=device, batch_size=extract_batch_size, model_id=video_model_id
+        backbone=video_backbone,
+        out_dim=vis_dim,
+        device=device,
+        batch_size=extract_batch_size,
+        model_id=video_model_id,
+        vis_stride_ticks=vis_stride_ticks,
     )
     aud_ext = AudioFeatureExtractor(
         backbone=audio_backbone,
@@ -905,32 +1055,38 @@ def run_feature_extraction(
 
     events_cache: Dict[str, Tuple[pd.DataFrame, pd.Series]] = {}
     manifest: List[Dict[str, Any]] = []
-    for game in games:
-        for sub in subjects:
-            recs = list_game_recordings(data_dir, subject=sub, game=game, tr=tr)
-            if not recs:
-                continue
-            if max_recordings_per_game > 0:
-                recs = recs[:max_recordings_per_game]
+    n_workers = max(1, int(num_cpu_workers))
+    prefetch_depth = n_workers * 2
 
-            fmri_path = (
-                Path(data_dir)
-                / game
-                / "fmri"
-                / f"{sub}_task-{game}_space-MNI152NLin2009cAsym_atlas-cneuromod2026_desc-{N_PARCELS}Parcels_timeseries.h5"
-            )
-            fmri_h5 = h5py.File(str(fmri_path), "r") if fmri_path.is_file() else None
-            sub_out = cache_root / game / sub
-            sub_out.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=n_workers) as cpu_pool, ThreadPoolExecutor(max_workers=2) as io_pool:
+        pending_writes: List[Future] = []
+        for game in games:
+            for sub in subjects:
+                recs = list_game_recordings(data_dir, subject=sub, game=game, tr=tr)
+                if not recs:
+                    continue
+                if max_recordings_per_game > 0:
+                    recs = recs[:max_recordings_per_game]
 
-            try:
-                try:
-                    from tqdm import tqdm as _tqdm
+                # Pre-populate events_cache on main thread once per unique run .tsv (zero thread contention!)
+                for ef in {r["events_file"] for r in recs}:
+                    if ef not in events_cache:
+                        df = pd.read_csv(ef, sep="\t")
+                        events_cache[ef] = (df, df["stim_file"].ffill().map(lambda s: Path(str(s)).stem))
 
-                    rec_iter = _tqdm(recs, desc=f"{game}/{sub}", unit="vid")
-                except Exception:
-                    rec_iter = recs
-                for rec in rec_iter:
+                fmri_path = (
+                    Path(data_dir)
+                    / game
+                    / "fmri"
+                    / f"{sub}_task-{game}_space-MNI152NLin2009cAsym_atlas-cneuromod2026_desc-{N_PARCELS}Parcels_timeseries.h5"
+                )
+                fmri_h5 = h5py.File(str(fmri_path), "r") if fmri_path.is_file() else None
+                sub_out = cache_root / game / sub
+                sub_out.mkdir(parents=True, exist_ok=True)
+
+                # Separate already-cached recordings (instant resume) from pending ones
+                todo_recs: List[Dict[str, Any]] = []
+                for rec in recs:
                     rec_id = rec["recording_id"]
                     npz_path = sub_out / f"{rec_id}.npz"
                     if npz_path.is_file():
@@ -948,69 +1104,120 @@ def run_feature_extraction(
                                 "path": str(npz_path.relative_to(cache_root)),
                             }
                         )
-                        continue
+                    else:
+                        todo_recs.append(rec)
 
-                    vis, retino = vis_ext.extract_recording(
-                        rec["video_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr
-                    )
-                    aud = aud_ext.extract_recording(rec["video_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
-                    motor, action_sem, event_sem = extract_motor_and_semantic_subticks(
-                        rec,
-                        action_types,
-                        action_phi,
-                        event_types,
-                        event_phi,
-                        sub_steps_per_tr=sub_steps_per_tr,
-                        tr=tr,
-                        events_cache=events_cache,
-                    )
-                    ll_official = extract_lowlevel_subticks(
-                        rec["lowlevel_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr
-                    )
-                    # Fuse 12-d official lowlevel.npy + 52-d OOD-invariant 2x2+Fovea Retinotopic Spatial-Motion = 64-d!
-                    lowlevel = np.concatenate([ll_official, retino], axis=1).astype(np.float32)
+                try:
+                    try:
+                        from tqdm import tqdm as _tqdm
 
-                    payload: Dict[str, np.ndarray] = {
-                        "vis": vis.astype(np.float16),
-                        "aud": aud.astype(np.float16),
-                        "motor": motor.astype(np.float32),
-                        "action_sem": action_sem.astype(np.float16),
-                        "event_sem": event_sem.astype(np.float16),
-                        "lowlevel": lowlevel.astype(np.float32),
-                    }
-                    n_trs_eff = rec["n_trs"]
-                    has_fmri = False
-                    if fmri_h5 is not None and rec["run_key"] in fmri_h5:
-                        fmri_run = fmri_h5[rec["run_key"]]
-                        fmri_slice = np.asarray(fmri_run[rec["first_tr"] : rec["last_tr"]], dtype=np.float32)
-                        # Clip tail-end truncated runs (7 documented CNeuroMod edge cases) cleanly!
-                        if fmri_slice.shape[0] < n_trs_eff:
-                            n_trs_eff = fmri_slice.shape[0]
-                            n_ticks_eff = n_trs_eff * sub_steps_per_tr
-                            for k in list(payload.keys()):
-                                payload[k] = payload[k][:n_ticks_eff]
-                        if n_trs_eff > 0:
-                            payload["fmri"] = fmri_slice[:n_trs_eff]
-                            has_fmri = True
+                        pbar = _tqdm(total=len(todo_recs), desc=f"{game}/{sub}", unit="vid")
+                    except Exception:
+                        pbar = None
 
-                    if n_trs_eff <= 0:
-                        continue
-                    # Uncompressed .npz writes ~5x faster and preloads ~5x faster during training (~6.5 GB total)
-                    np.savez(str(npz_path), **payload)
-                    manifest.append(
-                        {
-                            "recording_id": rec_id,
-                            "subject": sub,
-                            "game": game,
-                            "run_key": rec["run_key"],
-                            "n_trs": n_trs_eff,
-                            "has_fmri": has_fmri,
-                            "path": str(npz_path.relative_to(cache_root)),
+                    # Pipelined CPU prefetch ring buffer feeding the GPU back-to-back!
+                    futures: List[Future] = []
+                    submit_idx = 0
+                    while submit_idx < min(prefetch_depth, len(todo_recs)):
+                        futures.append(
+                            cpu_pool.submit(
+                                _cpu_prepare_recording,
+                                todo_recs[submit_idx],
+                                action_types,
+                                action_phi,
+                                event_types,
+                                event_phi,
+                                aud_ext.target_sr,
+                                sub_steps_per_tr,
+                                tr,
+                                events_cache,
+                            )
+                        )
+                        submit_idx += 1
+
+                    while futures:
+                        prep = futures.pop(0).result()
+                        if submit_idx < len(todo_recs):
+                            futures.append(
+                                cpu_pool.submit(
+                                    _cpu_prepare_recording,
+                                    todo_recs[submit_idx],
+                                    action_types,
+                                    action_phi,
+                                    event_types,
+                                    event_phi,
+                                    aud_ext.target_sr,
+                                    sub_steps_per_tr,
+                                    tr,
+                                    events_cache,
+                                )
+                            )
+                            submit_idx += 1
+
+                        rec = prep["rec"]
+                        rec_id = rec["recording_id"]
+                        npz_path = sub_out / f"{rec_id}.npz"
+
+                        vis, _ = vis_ext.extract_from_decoded(
+                            prep["frames_arr"],
+                            prep["times_arr"],
+                            rec,
+                            sub_steps_per_tr=sub_steps_per_tr,
+                            tr=tr,
+                            precomputed_retino=prep["retino_arr"],
+                            precomputed_chunks=prep["tick_chunks"],
+                        )
+                        aud = aud_ext.extract_from_waveform(
+                            prep["wav_arr"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr
+                        )
+                        payload: Dict[str, np.ndarray] = {
+                            "vis": vis.astype(np.float16),
+                            "aud": aud.astype(np.float16),
+                            "motor": prep["motor"].astype(np.float32),
+                            "action_sem": prep["action_sem"].astype(np.float16),
+                            "event_sem": prep["event_sem"].astype(np.float16),
+                            "lowlevel": prep["lowlevel"].astype(np.float32),
                         }
-                    )
-            finally:
-                if fmri_h5 is not None:
-                    fmri_h5.close()
+                        n_trs_eff = rec["n_trs"]
+                        has_fmri = False
+                        if fmri_h5 is not None and rec["run_key"] in fmri_h5:
+                            fmri_run = fmri_h5[rec["run_key"]]
+                            fmri_slice = np.asarray(fmri_run[rec["first_tr"] : rec["last_tr"]], dtype=np.float32)
+                            if fmri_slice.shape[0] < n_trs_eff:
+                                n_trs_eff = fmri_slice.shape[0]
+                                n_ticks_eff = n_trs_eff * sub_steps_per_tr
+                                for k in list(payload.keys()):
+                                    payload[k] = payload[k][:n_ticks_eff]
+                            if n_trs_eff > 0:
+                                payload["fmri"] = fmri_slice[:n_trs_eff]
+                                has_fmri = True
+
+                        if n_trs_eff > 0:
+                            # Async non-blocking disk write
+                            pending_writes.append(io_pool.submit(np.savez, str(npz_path), **payload))
+                            if len(pending_writes) > 16:
+                                pending_writes.pop(0).result()
+                            manifest.append(
+                                {
+                                    "recording_id": rec_id,
+                                    "subject": sub,
+                                    "game": game,
+                                    "run_key": rec["run_key"],
+                                    "n_trs": n_trs_eff,
+                                    "has_fmri": has_fmri,
+                                    "path": str(npz_path.relative_to(cache_root)),
+                                }
+                            )
+                        if pbar is not None:
+                            pbar.update(1)
+                    if pbar is not None:
+                        pbar.close()
+                finally:
+                    if fmri_h5 is not None:
+                        fmri_h5.close()
+
+        for fw in pending_writes:
+            fw.result()
 
     manifest_path = cache_root / "manifest.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -1018,6 +1225,7 @@ def run_feature_extraction(
             {
                 "tr": tr,
                 "sub_steps_per_tr": sub_steps_per_tr,
+                "vis_stride_ticks": vis_stride_ticks,
                 "video_backbone": video_backbone,
                 "audio_backbone": audio_backbone,
                 "vis_dim": vis_dim,
