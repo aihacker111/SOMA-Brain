@@ -80,18 +80,35 @@ def compute_fox_log_bias(
     g_k: torch.Tensor,
     causal: bool = True,
     q_offset: int = 0,
+    g_fut: Optional[torch.Tensor] = None,
+    future_lookahead_ticks: int = 0,
 ) -> torch.Tensor:
     """Compute FoX exponential forgetting log-bias `(B, H, T_q, T_k)` clamped to `[-60, 0]`.
 
-    `g_q, g_k` are cumulative log-retention gates `<= 0` of shape `(B, H, T_q)` and `(B, H, T_k)`.
+    Supports both:
+      - Strictly causal past memory (`future_lookahead_ticks == 0`).
+      - Asymmetric Bidirectional FoX (`future_lookahead_ticks > 0`): long-horizon causal memory up to 60s
+        on `k_pos <= q_pos` PLUS fast bounded anticipatory readiness-potential lookahead (`0 < k - q <= W_fut`)
+        with zero distant-future leakage (`k - q > W_fut -> -inf`).
     """
-    diff = (g_q.float().unsqueeze(-1) - g_k.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0)
-    if causal:
-        t_q, t_k = g_q.shape[-1], g_k.shape[-1]
-        q_pos = torch.arange(q_offset, q_offset + t_q, device=g_q.device).unsqueeze(1)
-        k_pos = torch.arange(t_k, device=g_q.device).unsqueeze(0)
-        diff = diff.masked_fill((k_pos > q_pos)[None, None], float("-inf"))
-    return diff
+    t_q, t_k = g_q.shape[-1], g_k.shape[-1]
+    q_pos = torch.arange(q_offset, q_offset + t_q, device=g_q.device).unsqueeze(1)
+    k_pos = torch.arange(t_k, device=g_q.device).unsqueeze(0)
+    delta = k_pos - q_pos  # > 0 means future key
+
+    past_diff = (g_q.float().unsqueeze(-1) - g_k.float().unsqueeze(-2)).clamp(min=-60.0, max=0.0)
+    if not causal:
+        return past_diff
+
+    w_fut = max(0, int(future_lookahead_ticks))
+    if w_fut == 0:
+        return past_diff.masked_fill((delta > 0)[None, None], float("-inf"))
+
+    # Future anticipatory decay: since g_fut is non-increasing cumsum <= 0, (g_fut[k] - g_fut[q]) <= 0 for k > q!
+    g_f = g_k.float() if g_fut is None else g_fut.float()
+    fut_diff = (g_f.unsqueeze(-2) - g_f.unsqueeze(-1)).clamp(min=-60.0, max=0.0)
+    bias = torch.where((delta <= 0)[None, None], past_diff, fut_diff)
+    return bias.masked_fill((delta > w_fut)[None, None], float("-inf"))
 
 
 def sdpa_with_additive_bias(

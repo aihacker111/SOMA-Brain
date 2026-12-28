@@ -1,0 +1,26 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Algonauts datasets, extracted caches, training runs & Codabench zips
+data/
+cache/
+runs/
+submissions/
+*.h5
+*.npy
+*.npz
+*.mp4
+*.pt
+*.pth
+*.zip
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

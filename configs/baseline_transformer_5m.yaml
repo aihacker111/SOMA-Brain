@@ -15,11 +15,11 @@ data:
 
 features:
   vis_dim: 1024
-  aud_dim: 256
+  aud_dim: 1024
   motor_dim: 16
   action_sem_dim: 384
   event_sem_dim: 385
-  lowlevel_dim: 12
+  lowlevel_dim: 64
   per_run_zscore: true
 
 model:
@@ -28,9 +28,11 @@ model:
   n_heads: 8
   n_kv_heads: 4
   mlp_hidden: 640
+  future_lookahead_ticks: 8  # Fair matched anticipatory lookahead
   rope_base: 10000.0
   dropout: 0.10
   hrf_lags_ticks: 36
+  hrf_future_ticks: 4
   hrf_basis_k: 3
   subject_lora_rank: 32
   modality_dropout:

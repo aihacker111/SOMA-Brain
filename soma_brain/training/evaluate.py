@@ -44,20 +44,23 @@ def predict_recording_continuous(
     chunk_trs: int = 40,
     device: torch.device = torch.device("cpu"),
     amp_dtype: Optional[torch.dtype] = None,
+    max_single_shot_trs: int = 160,
+    overlap_trs: int = 8,
 ) -> np.ndarray:
-    """Run model sequentially across a full recording carrying `(cells, edges, hrf_tail)` smoothly!"""
+    """Predict full recording with boundary-free anticipatory lookahead and continuous carry state.
+
+    Recordings `<= max_single_shot_trs` (~4 minutes, covering >98% of Algonauts videos) run in ONE
+    continuous pass so bounded anticipatory lookahead (`+8 ticks`) has zero chunk-edge truncation!
+    Longer recordings seamlessly stitch overlapping windows.
+    """
     model.eval()
     r = int(sub_steps_per_tr)
     n_ticks = int(arrays["motor"].shape[0])
     n_trs = n_ticks // r
     sub_t = torch.tensor([subject_idx], device=device, dtype=torch.long)
 
-    carry = None
-    preds: List[np.ndarray] = []
-    pos_tr = 0
-    while pos_tr < n_trs:
-        end_tr = min(n_trs, pos_tr + chunk_trs)
-        t0, t1 = pos_tr * r, end_tr * r
+    def _run_slice(s_tr: int, e_tr: int, carry_in: Any) -> tuple[np.ndarray, Any]:
+        t0, t1 = s_tr * r, e_tr * r
         streams = {
             mod: torch.from_numpy(arrays[mod][t0:t1]).unsqueeze(0).to(device)
             for mod in MODALITY_ORDER
@@ -65,14 +68,86 @@ def predict_recording_continuous(
         }
         if amp_dtype is not None and device.type == "cuda":
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                out = model(streams, sub_t, carry=carry, return_aux=False)
+                out = model(streams, sub_t, carry=carry_in, return_aux=False)
         else:
-            out = model(streams, sub_t, carry=carry, return_aux=False)
-        preds.append(out.fmri_pred[0].float().cpu().numpy())
-        carry = out.carry.detach()
-        pos_tr = end_tr
+            out = model(streams, sub_t, carry=carry_in, return_aux=False)
+        return out.fmri_pred[0].float().cpu().numpy(), out.carry.detach()
 
-    return np.concatenate(preds, axis=0).astype(np.float32)
+    if n_trs <= max_single_shot_trs:
+        pred, _ = _run_slice(0, n_trs, None)
+        return pred.astype(np.float32)
+
+    # Overlap-stitch long recordings so interior TRs always have full past + future lookahead
+    win = max(int(chunk_trs), int(overlap_trs) * 3)
+    ov = max(2, int(overlap_trs))
+    step = win - ov
+    n_parcels = N_PARCELS
+    acc: Optional[np.ndarray] = None
+    cnt = np.zeros((n_trs, 1), dtype=np.float32)
+    pos = 0
+    while pos < n_trs:
+        end = min(n_trs, pos + win)
+        pred_chunk, _ = _run_slice(pos, end, None)
+        if acc is None:
+            n_parcels = pred_chunk.shape[1]
+            acc = np.zeros((n_trs, n_parcels), dtype=np.float32)
+        # Keep interior cleanly (trim half-overlap on stitched boundaries)
+        keep_l = 0 if pos == 0 else (ov // 2)
+        keep_r = (end - pos) if end == n_trs else (end - pos - (ov - ov // 2))
+        acc[pos + keep_l : pos + keep_r] += pred_chunk[keep_l:keep_r]
+        cnt[pos + keep_l : pos + keep_r] += 1.0
+        if end == n_trs:
+            break
+        pos += step
+    assert acc is not None
+    return (acc / np.maximum(cnt, 1.0)).astype(np.float32)
+
+
+def ensemble_predictions_by_parcel(
+    preds_list: Sequence[Dict[str, Dict[str, np.ndarray]]],
+    parcel_r_list: Optional[Sequence[Optional[np.ndarray]]] = None,
+    temperature: float = 15.0,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """Meta FAIR TRIBE-style per-parcel weighted ensemble across multiple seeds/backbones!
+
+    Computes softmax weights `w_{m, p}` across candidate models separately for each of the 1,134 brain
+    parcels using each model's validation parcel accuracy `val_parcel_r`, falling back to uniform average
+    when `parcel_r_list` is unavailable.
+    """
+    n_models = len(preds_list)
+    if n_models == 0:
+        raise ValueError("preds_list cannot be empty")
+    if n_models == 1:
+        return preds_list[0]
+
+    use_weighted = (
+        parcel_r_list is not None
+        and len(parcel_r_list) == n_models
+        and all(v is not None for v in parcel_r_list)
+    )
+    if use_weighted:
+        assert parcel_r_list is not None
+        scores = np.stack([np.asarray(v, dtype=np.float64) for v in parcel_r_list], axis=0)  # (M, P)
+        logits = (scores - scores.max(axis=0, keepdims=True)) * float(temperature)
+        exps = np.exp(logits)
+        weights = (exps / exps.sum(axis=0, keepdims=True)).astype(np.float32)  # (M, P)
+    else:
+        weights = None
+
+    merged: Dict[str, Dict[str, np.ndarray]] = {}
+    ref = preds_list[0]
+    for sub, recs in ref.items():
+        merged[sub] = {}
+        for rec_id in recs.keys():
+            stack = [np.asarray(p[sub][rec_id], dtype=np.float32) for p in preds_list]
+            if weights is not None:
+                out = np.zeros_like(stack[0], dtype=np.float32)
+                for m_idx, arr in enumerate(stack):
+                    out += arr * weights[m_idx][None, :]
+            else:
+                out = np.mean(stack, axis=0).astype(np.float32)
+            merged[sub][rec_id] = out
+    return merged
 
 
 def load_parcel_groups(parcel_tsv: Optional[str | Path] = None, n_parcels: int = N_PARCELS) -> Dict[str, np.ndarray]:

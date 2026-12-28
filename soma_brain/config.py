@@ -31,11 +31,11 @@ class DataConfig:
 @dataclass
 class FeatureConfig:
     vis_dim: int = 1024
-    aud_dim: int = 256
+    aud_dim: int = 1024
     motor_dim: int = 16
     action_sem_dim: int = 384
     event_sem_dim: int = 385
-    lowlevel_dim: int = 12
+    lowlevel_dim: int = 64
     per_run_zscore: bool = True
 
 
@@ -53,6 +53,7 @@ class ModelConfig:
     use_fox: bool = True
     fox_min_halflife: float = 1.5
     fox_max_halflife: float = 120.0
+    future_lookahead_ticks: int = 8
     rope_base: float = 10000.0
     dropout: float = 0.10
 
@@ -65,6 +66,7 @@ class ModelConfig:
     synapse_dim: int = 16
 
     hrf_lags_ticks: int = 36
+    hrf_future_ticks: int = 4
     hrf_basis_k: int = 3
 
     subject_lora_rank: int = 32

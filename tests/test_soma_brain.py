@@ -12,11 +12,20 @@ import torch
 from soma_brain.config import FeatureConfig, load_config
 from soma_brain.core.hrf import BiophysicalHRFBank
 from soma_brain.data.dataset import generate_synthetic_algonauts_cache, load_recording_arrays, split_manifest
-from soma_brain.encoders.extract_features import encode_text_descriptions, load_event_vocabulary
+from soma_brain.encoders.extract_features import (
+    compute_retinotopic_video_features,
+    encode_text_descriptions,
+    load_event_vocabulary,
+)
 from soma_brain.encoders.modality_fusion import MODALITY_ORDER
 from soma_brain.model.baselines import PerParcelBandedRidge
 from soma_brain.model.soma_brain import SOMABrainModel
-from soma_brain.training.evaluate import evaluate_predictions_exact, pack_codabench_submission, predict_recording_continuous
+from soma_brain.training.evaluate import (
+    ensemble_predictions_by_parcel,
+    evaluate_predictions_exact,
+    pack_codabench_submission,
+    predict_recording_continuous,
+)
 from soma_brain.training.losses import compute_total_loss
 from soma_brain.training.trainer import build_model_from_config, run_ridge_experiment, train_neural_model
 
@@ -163,6 +172,44 @@ def test_official_vocab_and_codabench_submission_packager() -> None:
         }
         zip_p = pack_codabench_submission(preds, tpl_path, tmp_p / "out", n_parcels=1134, tag="test")
         assert zip_p.is_file() and zip_p.stat().st_size > 100
+
+
+def test_retinotopic_hemifield_and_anticipatory_bounds_and_ensemble() -> None:
+    """Verify all 3 Grandmaster OOD-safe upgrades:
+      1. Retinotopic 52-d features cleanly distinguish Left vs Right hemifield stimuli.
+      2. Anticipatory HRF (`future_ticks=4`) sees +4 ticks readiness potential but ZERO leakage beyond +4 ticks.
+      3. Per-parcel weighted ensemble properly weights stronger model per parcel!
+    """
+    # 1. Left-half bright/moving vs Right-half bright/moving
+    left_vid = np.zeros((4, 32, 32, 3), dtype=np.uint8)
+    left_vid[:, :, :16, :] = 200
+    right_vid = np.zeros((4, 32, 32, 3), dtype=np.uint8)
+    right_vid[:, :, 16:, :] = 200
+    f_left = compute_retinotopic_video_features(left_vid)
+    f_right = compute_retinotopic_video_features(right_vid)
+    assert f_left.shape == (52,) and f_right.shape == (52,)
+    # Index 40 is Left-Right luminance contrast
+    assert f_left[40] > 0.5 and f_right[40] < -0.5
+
+    # 2. Bounded anticipatory HRF (`future_ticks=4`) has ZERO leakage from ticks > current + 4
+    hrf = BiophysicalHRFBank(d_in=8, sub_steps_per_tr=3, tr=1.49, n_lags_ticks=36, n_basis=3, future_ticks=4)
+    with torch.no_grad():
+        hrf.residual_kernel.normal_(0.0, 0.5)
+    x = torch.randn(1, 60, 8)  # 20 TRs; TR 9 evaluates at tick 29 -> max allowed future tick is 29 + 4 = 33
+    y0, _ = hrf(x)
+    x_far_future = x.clone()
+    x_far_future[:, 34:, :] += 50.0  # strictly beyond TR 9's +4 lookahead bound!
+    y1, _ = hrf(x_far_future)
+    assert (y0[:, :10, :] - y1[:, :10, :]).abs().max().item() == 0.0
+
+    # 3. Per-parcel weighted ensemble favors model 0 on parcel 0 and model 1 on parcel 1
+    p0 = {"sub-01": {"r1": np.full((10, 4), 1.0, dtype=np.float32)}}
+    p1 = {"sub-01": {"r1": np.full((10, 4), 5.0, dtype=np.float32)}}
+    r0 = np.array([0.45, 0.10, 0.30, 0.30], dtype=np.float32)
+    r1 = np.array([0.10, 0.45, 0.30, 0.30], dtype=np.float32)
+    ens = ensemble_predictions_by_parcel([p0, p1], [r0, r1], temperature=20.0)
+    out = ens["sub-01"]["r1"]
+    assert out[0, 0] < 1.2 and out[0, 1] > 4.8 and abs(out[0, 2] - 3.0) < 1e-4
 
 
 def test_end_to_end_synthetic_logo_ood_training_and_baselines() -> None:

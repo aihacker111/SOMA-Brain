@@ -84,14 +84,17 @@ class MultimodalSensoryEncoder(nn.Module):
             }
         )
         # Keep high-dim projectors compact so total SOMA-Brain stays strictly <= 5M params
+        # Lossless 1024-d audio uses a learned 128-d bottleneck instead of lossy offline random projection!
         self.encoders = nn.ModuleDict(
             {
                 "vis": ModalityBottleneck(feat_cfg.vis_dim, d_model, hidden_dim=None, dropout=dropout),
-                "aud": ModalityBottleneck(feat_cfg.aud_dim, d_model, hidden_dim=None, dropout=dropout),
+                "aud": ModalityBottleneck(
+                    feat_cfg.aud_dim, d_model, hidden_dim=(128 if feat_cfg.aud_dim > d_model else None), dropout=dropout
+                ),
                 "motor": ModalityBottleneck(feat_cfg.motor_dim, d_model, hidden_dim=96, dropout=dropout * 0.5),
                 "action_sem": ModalityBottleneck(feat_cfg.action_sem_dim, d_model, hidden_dim=128, dropout=dropout),
                 "event_sem": ModalityBottleneck(feat_cfg.event_sem_dim, d_model, hidden_dim=128, dropout=dropout),
-                "lowlevel": ModalityBottleneck(feat_cfg.lowlevel_dim, d_model, hidden_dim=64, dropout=dropout * 0.5),
+                "lowlevel": ModalityBottleneck(feat_cfg.lowlevel_dim, d_model, hidden_dim=96, dropout=dropout * 0.5),
             }
         )
         # Learnable fallback embedding when a modality is dropped or missing on an OOD game

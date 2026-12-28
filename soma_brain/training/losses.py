@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -108,17 +108,57 @@ def efference_copy_loss(
     return sum(terms) / float(len(terms))
 
 
+def subject_concat_pearson_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    valid_mask: torch.Tensor,
+    subject_idx: torch.Tensor,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Differentiable `1 - mean_r` concatenating all valid TRs per subject across the batch.
+
+    Matches Codabench's exact scoring formula (all recordings of a subject concatenated BEFORE computing
+    parcel-wise Pearson r), penalizing between-recording mean/scale drift!
+    """
+    pf = pred.float()
+    tf = target.float()
+    sub_rs = []
+    for s_val in torch.unique(subject_idx):
+        sel = subject_idx == s_val
+        vm = valid_mask[sel]  # (B_s, T)
+        p_s = pf[sel][vm]     # (N_valid, P)
+        t_s = tf[sel][vm]     # (N_valid, P)
+        if p_s.shape[0] < 6:
+            continue
+        pc = p_s - p_s.mean(dim=0, keepdim=True)
+        tc = t_s - t_s.mean(dim=0, keepdim=True)
+        num = (pc * tc).sum(dim=0)
+        den = torch.sqrt(pc.pow(2).sum(dim=0).clamp(min=eps) * tc.pow(2).sum(dim=0).clamp(min=eps))
+        sub_rs.append((num / den).clamp(-1.0, 1.0).mean())
+    if not sub_rs:
+        return masked_pearson_loss(pred, target, valid_mask, eps=eps)
+    mean_r = torch.stack(sub_rs).mean()
+    return 1.0 - mean_r, mean_r.detach()
+
+
 def compute_total_loss(
     out: BrainForwardOutput,
     fmri_target: torch.Tensor,
     valid_mask: torch.Tensor,
     streams: Dict[str, torch.Tensor],
+    subject_idx: Optional[torch.Tensor] = None,
     w_pearson: float = 1.0,
     w_mse: float = 0.20,
     w_fc: float = 0.10,
     w_eff: float = 0.15,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    l_p, mean_r = masked_pearson_loss(out.fmri_pred, fmri_target, valid_mask)
+    l_p_chunk, r_chunk = masked_pearson_loss(out.fmri_pred, fmri_target, valid_mask)
+    if subject_idx is not None:
+        l_p_sub, r_sub = subject_concat_pearson_loss(out.fmri_pred, fmri_target, valid_mask, subject_idx)
+        l_p = 0.5 * l_p_chunk + 0.5 * l_p_sub
+        mean_r = 0.5 * r_chunk + 0.5 * r_sub
+    else:
+        l_p, mean_r = l_p_chunk, r_chunk
     l_m = masked_mse_loss(out.fmri_pred, fmri_target, valid_mask) if w_mse > 0.0 else l_p.new_zeros(())
     l_fc = functional_connectivity_loss(out.fmri_pred, fmri_target, valid_mask) if w_fc > 0.0 else l_p.new_zeros(())
     l_eff = efference_copy_loss(out, streams) if w_eff > 0.0 else l_p.new_zeros(())

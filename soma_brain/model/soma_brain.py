@@ -198,6 +198,7 @@ class SOMABrainModel(nn.Module):
                     use_fox=m.use_fox,
                     fox_min_halflife=m.fox_min_halflife,
                     fox_max_halflife=m.fox_max_halflife,
+                    future_lookahead_ticks=m.future_lookahead_ticks,
                     use_living_synapses=m.use_living_synapses,
                     synapse_dim=m.synapse_dim,
                     dropout=m.dropout,
@@ -213,6 +214,7 @@ class SOMABrainModel(nn.Module):
             tr=cfg.data.tr,
             n_lags_ticks=m.hrf_lags_ticks,
             n_basis=m.hrf_basis_k,
+            future_ticks=m.hrf_future_ticks,
         )
         self.readout = AnatomicalSubjectReadout(
             d_in=2 * d,

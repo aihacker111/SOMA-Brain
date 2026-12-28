@@ -50,13 +50,22 @@ class StandardTransformerBlock(nn.Module):
         self.ffn_norm = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, mlp_hidden, act="silu", dropout=self.dropout)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         q, k, v = self.qkv(self.attn_norm(x)).split(self.split_sizes, dim=-1)
         q = apply_rope(self.q_norm(split_heads(q, self.n_heads)), cos, sin)
         k = apply_rope(self.k_norm(split_heads(k, self.n_kv_heads)), cos, sin)
         k, v = repeat_kv(k, split_heads(v, self.n_kv_heads), self.n_heads)
         drop_p = self.dropout if self.training else 0.0
-        attn = F.scaled_dot_product_attention(q, k, v, dropout_p=drop_p, is_causal=True)
+        if attn_mask is not None:
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
+        else:
+            attn = F.scaled_dot_product_attention(q, k, v, dropout_p=drop_p, is_causal=True)
         x = x + self.drop(self.o_proj(merge_heads(attn)))
         return x + self.drop(self.ffn(self.ffn_norm(x)))
 
@@ -94,6 +103,7 @@ class TRIBETransformerBaseline(nn.Module):
             tr=cfg.data.tr,
             n_lags_ticks=m.hrf_lags_ticks,
             n_basis=m.hrf_basis_k,
+            future_ticks=m.hrf_future_ticks,
         )
         self.readout = AnatomicalSubjectReadout(
             d_in=d,
@@ -128,8 +138,13 @@ class TRIBETransformerBaseline(nn.Module):
         cos, sin = build_rope_cache(
             seq_len, self.layers[0].head_dim, device=device, dtype=dtype, base=self.cfg.model.rope_base
         )
+        w_fut = max(0, int(self.cfg.model.future_lookahead_ticks))
+        attn_mask = None
+        if w_fut > 0:
+            idx = torch.arange(seq_len, device=device)
+            attn_mask = ((idx[None, :] - idx[:, None]) <= w_fut)[None, None]
         for layer in self.layers:
-            h = layer(h, cos=cos, sin=sin)
+            h = layer(h, cos=cos, sin=sin, attn_mask=attn_mask)
         h = self.out_norm(h)
         h_bold, new_tail = self.hrf_bank(h, prev_tail=carry.hrf_tail)
         fmri_pred = self.readout(h_bold, subject_idx)

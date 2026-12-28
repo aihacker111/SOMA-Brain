@@ -315,6 +315,91 @@ def extract_motor_and_semantic_subticks(
     return motor, action_sem, event_sem
 
 
+def compute_retinotopic_video_features(chunk: np.ndarray) -> np.ndarray:
+    """Extract 52-d OOD-invariant Retinotopic Spatial-Motion features from one tick's RGB frames `(F, H, W, 3)`.
+
+    Preserves contralateral Left/Right hemifield & Upper/Lower visual field topography (critical for V1-V4/MT!):
+      - 5 spatial zones (Top-Left, Top-Right, Bottom-Left, Bottom-Right, Center Fovea) x 8 descriptors = 40 dims:
+          [mean_R, mean_G, mean_B, std_luma, edge_energy, mean_motion, max_motion, color_sat]
+      - 12 explicit Retinotopic Contrast descriptors:
+          Left - Right (luma, edge, motion, R-B color), Top - Bottom (luma, edge, motion, R-B color),
+          Center - Periphery (luma, edge, motion), Horizontal motion asymmetry (Right_motion - Left_motion)
+    """
+    f_arr = chunk.astype(np.float32) / 255.0
+    n_f, h, w, _ = f_arr.shape
+    luma = 0.299 * f_arr[..., 0] + 0.587 * f_arr[..., 1] + 0.114 * f_arr[..., 2]  # (F, H, W)
+    # Temporal motion magnitude between consecutive frames
+    if n_f > 1:
+        motion = np.abs(luma[1:] - luma[:-1])
+    else:
+        motion = np.zeros_like(luma)
+    # Spatial edge magnitude on middle frame
+    mid_luma = luma[n_f // 2]
+    gx = np.abs(np.diff(mid_luma, axis=1, append=mid_luma[:, -1:]))
+    gy = np.abs(np.diff(mid_luma, axis=0, append=mid_luma[-1:, :]))
+    edges = gx + gy
+    sat = f_arr.max(axis=-1) - f_arr.min(axis=-1)
+
+    mh, mw = max(1, h // 2), max(1, w // 2)
+    h1, h2 = h // 4, max(h // 4 + 1, (3 * h) // 4)
+    w1, w2 = w // 4, max(w // 4 + 1, (3 * w) // 4)
+    zones = [
+        (slice(0, mh), slice(0, mw)),     # 0: Top-Left (Left hemifield -> Right cortex!)
+        (slice(0, mh), slice(mw, w)),     # 1: Top-Right (Right hemifield -> Left cortex!)
+        (slice(mh, h), slice(0, mw)),     # 2: Bottom-Left
+        (slice(mh, h), slice(mw, w)),     # 3: Bottom-Right
+        (slice(h1, h2), slice(w1, w2)),   # 4: Center Fovea
+    ]
+    z_feats = np.zeros((5, 8), dtype=np.float32)
+    for zi, (ys, xs) in enumerate(zones):
+        z_rgb = f_arr[:, ys, xs, :]
+        z_lum = luma[:, ys, xs]
+        z_mot = motion[:, ys, xs]
+        z_edg = edges[ys, xs]
+        z_sat = sat[:, ys, xs]
+        z_feats[zi, 0:3] = z_rgb.mean(axis=(0, 1, 2))
+        z_feats[zi, 3] = float(z_lum.std())
+        z_feats[zi, 4] = float(z_edg.mean())
+        z_feats[zi, 5] = float(z_mot.mean())
+        z_feats[zi, 6] = float(z_mot.max()) if z_mot.size > 0 else 0.0
+        z_feats[zi, 7] = float(z_sat.mean())
+
+    # Left = (TL + BL)/2, Right = (TR + BR)/2, Top = (TL + TR)/2, Bottom = (BL + BR)/2, Periph = avg(0..3)
+    left = 0.5 * (z_feats[0] + z_feats[2])
+    right = 0.5 * (z_feats[1] + z_feats[3])
+    top = 0.5 * (z_feats[0] + z_feats[1])
+    bot = 0.5 * (z_feats[2] + z_feats[3])
+    periph = 0.25 * (z_feats[0] + z_feats[1] + z_feats[2] + z_feats[3])
+    fovea = z_feats[4]
+
+    luma_z = 0.299 * z_feats[:, 0] + 0.587 * z_feats[:, 1] + 0.114 * z_feats[:, 2]
+    rb_z = z_feats[:, 0] - z_feats[:, 2]
+    l_lum, r_lum = 0.5 * (luma_z[0] + luma_z[2]), 0.5 * (luma_z[1] + luma_z[3])
+    t_lum, b_lum = 0.5 * (luma_z[0] + luma_z[1]), 0.5 * (luma_z[2] + luma_z[3])
+    l_rb, r_rb = 0.5 * (rb_z[0] + rb_z[2]), 0.5 * (rb_z[1] + rb_z[3])
+    t_rb, b_rb = 0.5 * (rb_z[0] + rb_z[1]), 0.5 * (rb_z[2] + rb_z[3])
+    p_lum = 0.25 * luma_z[:4].sum()
+
+    contrasts = np.array(
+        [
+            l_lum - r_lum,
+            left[4] - right[4],
+            left[5] - right[5],
+            l_rb - r_rb,
+            t_lum - b_lum,
+            top[4] - bot[4],
+            top[5] - bot[5],
+            t_rb - b_rb,
+            luma_z[4] - p_lum,
+            fovea[4] - periph[4],
+            fovea[5] - periph[5],
+            right[6] - left[6],
+        ],
+        dtype=np.float32,
+    )
+    return np.concatenate([z_feats.reshape(-1), contrasts], axis=0)
+
+
 class VideoFeatureExtractor:
     """Pluggable batched frozen video backbone (`vjepa2`, `dinov2`, `slow_r50`, or fast `pixel_stats`)."""
 
@@ -375,7 +460,8 @@ class VideoFeatureExtractor:
         recording: Dict[str, Any],
         sub_steps_per_tr: int = 3,
         tr: float = TR_SECONDS,
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return `(vis_emb [L, vis_dim], retino_feats [L, 52])` in one single video decode pass!"""
         import av
         import torch
 
@@ -392,21 +478,28 @@ class VideoFeatureExtractor:
             times.append(float(frame.pts * stream.time_base))
         container.close()
         if not frames:
-            return np.zeros((n_ticks, self.out_dim), dtype=np.float32)
+            return np.zeros((n_ticks, self.out_dim), dtype=np.float32), np.zeros((n_ticks, 52), dtype=np.float32)
         frames_arr = np.asarray(frames, dtype=np.uint8)
         times_arr = np.asarray(times, dtype=np.float64)
+
+        tick_chunks: List[np.ndarray] = []
+        retino_list: List[np.ndarray] = []
+        for tick in range(n_ticks):
+            s = t0 + tick * dt
+            e = s + dt
+            idx = np.where((times_arr >= s) & (times_arr < e))[0]
+            if idx.size == 0:
+                idx = np.array([int(np.argmin(np.abs(times_arr - s)))])
+            ch = frames_arr[idx]
+            tick_chunks.append(ch)
+            retino_list.append(compute_retinotopic_video_features(ch))
+        retino_arr = np.asarray(retino_list, dtype=np.float32)
 
         raw_feats: List[np.ndarray] = []
         dev_type = "cuda" if "cuda" in self.device else "cpu"
 
         if self.backbone == "pixel_stats":
-            for tick in range(n_ticks):
-                s = t0 + tick * dt
-                e = s + dt
-                idx = np.where((times_arr >= s) & (times_arr < e))[0]
-                if idx.size == 0:
-                    idx = np.array([int(np.argmin(np.abs(times_arr - s)))])
-                chunk = frames_arr[idx]
+            for chunk in tick_chunks:
                 mid = chunk[len(chunk) // 2].astype(np.float32) / 255.0
                 delta = (chunk[-1].astype(np.float32) - chunk[0].astype(np.float32)) / 255.0
                 h, w, _ = mid.shape
@@ -414,17 +507,7 @@ class VideoFeatureExtractor:
                 grid_m = mid[: bh * 8, : bw * 8].reshape(8, bh, 8, bw, 3).mean(axis=(1, 3)).reshape(-1)
                 grid_d = np.abs(delta[: bh * 8, : bw * 8]).reshape(8, bh, 8, bw, 3).mean(axis=(1, 3)).reshape(-1)
                 raw_feats.append(np.concatenate([grid_m, grid_d], axis=0))
-            return self._project_dim(np.asarray(raw_feats, dtype=np.float32))
-
-        # Build tick frame slices once, then run batched GPU forward passes (8-12x faster on RTX 3090!)
-        tick_chunks: List[np.ndarray] = []
-        for tick in range(n_ticks):
-            s = t0 + tick * dt
-            e = s + dt
-            idx = np.where((times_arr >= s) & (times_arr < e))[0]
-            if idx.size == 0:
-                idx = np.array([int(np.argmin(np.abs(times_arr - s)))])
-            tick_chunks.append(frames_arr[idx])
+            return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
 
         bs = self.batch_size
         for b0 in range(0, n_ticks, bs):
@@ -470,7 +553,7 @@ class VideoFeatureExtractor:
                     feats = self.model(bx)["blocks.5.pool"].flatten(1).float()
                 raw_feats.extend(feats.cpu().numpy())
 
-        return self._project_dim(np.asarray(raw_feats, dtype=np.float32))
+        return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
 
 
 class AudioFeatureExtractor:
@@ -479,7 +562,7 @@ class AudioFeatureExtractor:
     def __init__(
         self,
         backbone: str = "mfcc_mel",
-        out_dim: int = 256,
+        out_dim: int = 1024,
         device: str = "cuda",
         batch_size: int = 64,
     ) -> None:
@@ -601,11 +684,11 @@ def run_feature_extraction(
     cache_dir: str | Path,
     games: List[str],
     subjects: Optional[List[str]] = None,
-    video_backbone: str = "dinov2",
-    audio_backbone: str = "mfcc_mel",
+    video_backbone: str = "vjepa2",
+    audio_backbone: str = "wav2vec2_bert",
     text_backend: str = "minilm",
     vis_dim: int = 1024,
-    aud_dim: int = 256,
+    aud_dim: int = 1024,
     sub_steps_per_tr: int = 3,
     tr: float = TR_SECONDS,
     device: str = "cuda",
@@ -674,12 +757,18 @@ def run_feature_extraction(
                         )
                         continue
 
-                    vis = vis_ext.extract_recording(rec["video_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
+                    vis, retino = vis_ext.extract_recording(
+                        rec["video_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr
+                    )
                     aud = aud_ext.extract_recording(rec["video_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
                     motor, action_sem, event_sem = extract_motor_and_semantic_subticks(
                         rec, action_types, action_phi, event_types, event_phi, sub_steps_per_tr=sub_steps_per_tr, tr=tr
                     )
-                    lowlevel = extract_lowlevel_subticks(rec["lowlevel_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
+                    ll_official = extract_lowlevel_subticks(
+                        rec["lowlevel_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr
+                    )
+                    # Fuse 12-d official lowlevel.npy + 52-d OOD-invariant 2x2+Fovea Retinotopic Spatial-Motion = 64-d!
+                    lowlevel = np.concatenate([ll_official, retino], axis=1).astype(np.float32)
 
                     payload: Dict[str, np.ndarray] = {
                         "vis": vis.astype(np.float16),

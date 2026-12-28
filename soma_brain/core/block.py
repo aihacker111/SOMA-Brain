@@ -48,6 +48,7 @@ class BrainLivingGraphBlock(nn.Module):
         use_fox: bool = True,
         fox_min_halflife: float = 1.5,
         fox_max_halflife: float = 120.0,
+        future_lookahead_ticks: int = 8,
         use_living_synapses: bool = True,
         synapse_dim: int = 16,
         dropout: float = 0.10,
@@ -65,6 +66,7 @@ class BrainLivingGraphBlock(nn.Module):
         self.use_diff_attn = bool(use_diff_attn)
         self.use_attn_gate = bool(use_attn_gate)
         self.use_fox = bool(use_fox)
+        self.future_lookahead_ticks = max(0, int(future_lookahead_ticks))
         self.use_living_synapses = bool(use_living_synapses)
         self.synapse_dim = int(synapse_dim)
         self.dropout = float(max(0.0, dropout))
@@ -125,12 +127,20 @@ class BrainLivingGraphBlock(nn.Module):
                 math.log10(max(fox_max_halflife, fox_min_halflife + 1.0)),
                 steps=n_heads,
             )
-            # sigmoid(bias) = 2^(-1 / halflife) -> log_retain = log(sigmoid(logit))
             retain = torch.pow(2.0, -1.0 / halflives).clamp(1e-4, 1.0 - 1e-4)
-            init_bias = torch.log(retain / (1.0 - retain))
-            self.fox_proj.bias.data.copy_(init_bias)
+            self.fox_proj.bias.data.copy_(torch.log(retain / (1.0 - retain)))
+            if self.future_lookahead_ticks > 0:
+                # Short-horizon anticipatory readiness-potential decay (halflives 0.75 -> 3.5 ticks ≈ 0.4-1.8s)
+                self.fox_future_proj: Optional[nn.Linear] = nn.Linear(d_model, n_heads, bias=True)
+                nn.init.zeros_(self.fox_future_proj.weight)
+                fut_hl = torch.logspace(math.log10(0.75), math.log10(3.5), steps=n_heads)
+                fut_ret = torch.pow(2.0, -1.0 / fut_hl).clamp(1e-4, 1.0 - 1e-4)
+                self.fox_future_proj.bias.data.copy_(torch.log(fut_ret / (1.0 - fut_ret)))
+            else:
+                self.fox_future_proj = None
         else:
             self.fox_proj = None
+            self.fox_future_proj = None
 
         # 3-WL Living Synapse Readout (Cell-to-Cell Attention Bias + Signed Synaptic Conductance!)
         if self.use_living_synapses:
@@ -248,16 +258,28 @@ class BrainLivingGraphBlock(nn.Module):
         x_norm = self.attn_pre_norm(h_fast)
         q_f, k_f, v_f = self._project_qkv(x_norm)
 
-        # FoX cumulative log-retention over Fast Timeline
+        # Asymmetric Bidirectional FoX cumulative log-retention over Fast Timeline
         if self.fox_proj is not None:
             log_ret = F.logsigmoid(self.fox_proj(x_norm).float()).transpose(1, 2)  # (B, H, L)
             g_f = log_ret.cumsum(dim=-1)
-            fast_bias = compute_fox_log_bias(g_f, g_f, causal=True)  # (B, H, L, L)
+            g_fut = (
+                F.logsigmoid(self.fox_future_proj(x_norm).float()).transpose(1, 2).cumsum(dim=-1)
+                if self.fox_future_proj is not None
+                else None
+            )
+            fast_bias = compute_fox_log_bias(
+                g_f,
+                g_f,
+                causal=True,
+                g_fut=g_fut,
+                future_lookahead_ticks=self.future_lookahead_ticks,
+            )
         else:
             idx = torch.arange(seq_len, device=h_fast.device)
-            causal_mask = (idx[None, :] > idx[:, None])[None, None]
+            allow_fut = self.future_lookahead_ticks
+            mask_out = ((idx[None, :] - idx[:, None]) > allow_fut)[None, None]
             fast_bias = torch.zeros((bsz, self.n_heads, seq_len, seq_len), device=h_fast.device, dtype=torch.float32)
-            fast_bias = fast_bias.masked_fill(causal_mask, float("-inf"))
+            fast_bias = fast_bias.masked_fill(mask_out, float("-inf"))
 
         # Concatenate Living Active Brain Cells onto KV (exact Log-Mass-Decay attention, tau=inf!)
         if cells is not None and cell_log_mass is not None and cell_alive is not None:

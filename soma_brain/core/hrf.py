@@ -76,7 +76,11 @@ def canonical_hrf_basis(
 
 
 class BiophysicalHRFBank(nn.Module):
-    """Strictly causal depthwise Biophysical HRF filter bank mapping `(B, L_ticks, D) -> (B, T_trs, D)`."""
+    """Biophysical Double-Gamma HRF filter bank mapping `(B, L_ticks, D) -> (B, T_trs, D)`.
+
+    Supports both strictly causal (`future_ticks = 0`) and bounded anticipatory readiness-potential
+    (`future_ticks = 4`, ~2.0s pre-action lookahead, zero-initialized at step 0 -> exact canonical SPM HRF!).
+    """
 
     def __init__(
         self,
@@ -85,29 +89,37 @@ class BiophysicalHRFBank(nn.Module):
         tr: float = 1.49,
         n_lags_ticks: int = 36,
         n_basis: int = 3,
+        future_ticks: int = 0,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
         self.sub_steps_per_tr = int(sub_steps_per_tr)
         self.tr = float(tr)
         self.n_lags_ticks = int(n_lags_ticks)
+        self.future_ticks = max(0, int(future_ticks))
+        self.total_taps = self.n_lags_ticks + self.future_ticks
         self.n_basis = int(n_basis)
 
         dt = self.tr / float(self.sub_steps_per_tr)
-        basis = canonical_hrf_basis(n_lags=self.n_lags_ticks, dt=dt, n_basis=self.n_basis)
-        self.register_buffer("hrf_basis", basis, persistent=True)  # (K_b, n_lags)
+        past_basis = canonical_hrf_basis(n_lags=self.n_lags_ticks, dt=dt, n_basis=self.n_basis)  # (K_b, n_lags)
+        if self.future_ticks > 0:
+            # Pad zeros on future taps (right side of Conv1d kernel) so canonical basis stays 100% causal at init!
+            basis = F.pad(past_basis, (0, self.future_ticks), value=0.0)
+        else:
+            basis = past_basis
+        self.register_buffer("hrf_basis", basis, persistent=True)  # (K_b, total_taps)
 
         # Per-channel combination of canonical + temporal-deriv + dispersion-deriv (init to pure canonical HRF!)
         init_w = torch.zeros(self.d_in, self.n_basis)
         init_w[:, 0] = 1.0
         self.basis_weights = nn.Parameter(init_w)
-        # Small learnable fine-grained residual tap (zero-initialized -> exact canonical HRF at step 0!)
-        self.residual_kernel = nn.Parameter(torch.zeros(self.d_in, self.n_lags_ticks))
+        # Small learnable fine-grained residual tap covering past lags + optional pre-action readiness taps
+        self.residual_kernel = nn.Parameter(torch.zeros(self.d_in, self.total_taps))
         self.residual_scale = nn.Parameter(torch.tensor(-2.5))  # sigmoid(-2.5) ≈ 0.076 bounded residual
 
     def effective_kernels(self) -> torch.Tensor:
-        """Return `(D, 1, n_lags)` strictly causal HRF kernels."""
-        base_k = self.basis_weights @ self.hrf_basis  # (D, n_lags)
+        """Return `(D, 1, total_taps)` HRF kernels (oldest past lag at idx 0 -> newest future tap at idx -1)."""
+        base_k = self.basis_weights @ self.hrf_basis  # (D, total_taps)
         res_w = 0.25 * torch.sigmoid(self.residual_scale)
         return (base_k + res_w * self.residual_kernel).unsqueeze(1)
 
@@ -121,30 +133,33 @@ class BiophysicalHRFBank(nn.Module):
         Args:
           x_neural:  `(B, L, D)` neural-time latents where `L = T * sub_steps_per_tr`.
           prev_tail: optional `(B, n_lags - 1, D)` tail from preceding chunk for seamless continuous runs.
-
-        Returns:
-          `(h_bold, new_tail)` where `h_bold` has shape `(B, T, D)` and `new_tail` has shape `(B, n_lags - 1, D)`.
         """
         bsz, seq_len, dim = x_neural.shape
         r = self.sub_steps_per_tr
         if seq_len % r != 0:
             raise ValueError(f"Expected neural sequence length divisible by sub_steps_per_tr={r}, got {seq_len}")
-        pad_len = self.n_lags_ticks - 1
-        if prev_tail is not None:
-            x_cat = torch.cat([prev_tail.to(device=x_neural.device, dtype=x_neural.dtype), x_neural], dim=1)
-            if x_cat.shape[1] < seq_len + pad_len:
-                need = seq_len + pad_len - x_cat.shape[1]
-                x_cat = torch.cat([x_neural.new_zeros(bsz, need, dim), x_cat], dim=1)
+        pad_left = self.n_lags_ticks - 1
+        pad_right = self.future_ticks
+
+        if prev_tail is not None and pad_left > 0:
+            x_left = torch.cat([prev_tail.to(device=x_neural.device, dtype=x_neural.dtype), x_neural], dim=1)
+            if x_left.shape[1] < seq_len + pad_left:
+                need = seq_len + pad_left - x_left.shape[1]
+                x_left = torch.cat([x_neural.new_zeros(bsz, need, dim), x_left], dim=1)
             else:
-                x_cat = x_cat[:, -(seq_len + pad_len) :, :]
+                x_left = x_left[:, -(seq_len + pad_left) :, :]
+        elif pad_left > 0:
+            x_left = torch.cat([x_neural.new_zeros(bsz, pad_left, dim), x_neural], dim=1)
         else:
-            x_cat = torch.cat([x_neural.new_zeros(bsz, pad_len, dim), x_neural], dim=1)
+            x_left = x_neural
 
-        new_tail = x_cat[:, -pad_len:, :].detach() if pad_len > 0 else x_neural[:, :0, :].detach()
+        new_tail = x_left[:, -pad_left:, :].detach() if pad_left > 0 else x_neural[:, :0, :].detach()
+        x_cat = (
+            torch.cat([x_left, x_neural.new_zeros(bsz, pad_right, dim)], dim=1) if pad_right > 0 else x_left
+        )
 
-        # Depthwise causal convolution over time (evaluated in fp32 for numeric stability under bf16 AMP)
+        # Depthwise temporal convolution (fp32 for numeric stability under bf16 AMP)
         kernels = self.effective_kernels().to(device=x_neural.device, dtype=torch.float32)
         y_ticks = F.conv1d(x_cat.transpose(1, 2).float(), kernels, groups=dim)  # (B, D, L)
-        # Sample at end of each TR window (`r-1, 2r-1, ...`) -> strictly causal TR alignment!
         y_tr = y_ticks[:, :, (r - 1) :: r].transpose(1, 2).to(x_neural.dtype)  # (B, T, D)
         return y_tr, new_tail

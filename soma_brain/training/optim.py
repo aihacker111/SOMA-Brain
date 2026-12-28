@@ -21,6 +21,7 @@ _NEVER_MUON = (
     "lambda_q2",
     "lambda_k2",
     "fox_proj",
+    "fox_future_proj",
     "syn_to_bias",
     "syn_to_cond",
     "raw_syn_scale",
