@@ -25,6 +25,8 @@ class DataConfig:
     n_parcels: int = N_PARCELS
     subjects: List[str] = field(default_factory=lambda: list(ALL_SUBJECTS))
     chunk_trs: int = 40
+    ctx_past_trs: int = 12
+    ctx_future_trs: int = 2
     overlap_trs: int = 8
 
 
@@ -55,21 +57,27 @@ class ModelConfig:
     fox_max_halflife: float = 120.0
     future_lookahead_ticks: int = 8
     rope_base: float = 10000.0
-    dropout: float = 0.10
+    dropout: float = 0.15
+    readout_dropout: float = 0.30
+    feature_noise_std: float = 0.12
+    temporal_cutout_prob: float = 0.15
 
-    n_cells_init: int = 12
+    n_cells_init: int = 1
     n_cells_max: int = 32
     slow_cell_frac: float = 0.25
+    cell_window_trs: int = 8
     t_cycles: int = 2
 
     use_living_synapses: bool = True
     synapse_dim: int = 16
+    use_thalamocortical_skip: bool = True
 
     hrf_lags_ticks: int = 36
     hrf_future_ticks: int = 4
     hrf_basis_k: int = 3
+    use_per_parcel_hrf: bool = True
 
-    subject_lora_rank: int = 32
+    subject_lora_rank: int = 24
     use_efference_aux: bool = True
 
     modality_dropout: Dict[str, float] = field(
@@ -105,9 +113,13 @@ class TrainingConfig:
     loss_efference_weight: float = 0.15
 
     morphogenesis_enabled: bool = True
-    morphogenesis_start_epoch: int = 3
+    morphogenesis_every_steps: int = 200
+    morphogenesis_min_age: int = 100
+    morphogenesis_stop_frac: float = 0.65
+    morphogenesis_conflict_thresh: float = 0.12
+    morphogenesis_start_epoch: int = 1
     morphogenesis_every_epochs: int = 2
-    morphogenesis_max_splits_per_event: int = 2
+    morphogenesis_max_splits_per_event: int = 1
 
 
 @dataclass

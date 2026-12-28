@@ -61,21 +61,28 @@ class BrainForwardOutput:
 
 
 class AnatomicalSubjectReadout(nn.Module):
-    """Shared universal brain topography + per-subject FiLM & Low-Rank Adapter -> 1,134 parcels."""
+    """Shared universal brain topography + per-subject FiLM & Low-Rank Adapter + Per-Parcel/Subject HRF Mixing.
+
+    Supports both single-basis `(B, T, d_in)` and multi-basis `(B, M_b, T, d_in)` HRF inputs:
+    when `M_b > 1`, EVERY parcel in EVERY subject learns its own exact vascular HRF latency, width, and
+    pre-action readiness combination via `(1 + S) * P * M_b` (~27K) biophysical weights!
+    """
 
     def __init__(
         self,
         d_in: int = 512,
         n_parcels: int = 1134,
         n_subjects: int = 5,
-        lora_rank: int = 32,
-        dropout: float = 0.10,
+        lora_rank: int = 24,
+        dropout: float = 0.30,
+        n_hrf_bases: int = 1,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
         self.n_parcels = int(n_parcels)
         self.n_subjects = int(n_subjects)
         self.lora_rank = int(lora_rank)
+        self.n_hrf_bases = max(1, int(n_hrf_bases))
 
         self.in_norm = RMSNorm(d_in)
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
@@ -92,19 +99,43 @@ class AnatomicalSubjectReadout(nn.Module):
         self.sub_lora_u = nn.Parameter(torch.zeros(n_subjects, lora_rank, n_parcels))
         self.sub_bias = nn.Parameter(torch.zeros(n_subjects, n_parcels))
 
-    def forward(self, h_bold: torch.Tensor, subject_idx: torch.Tensor) -> torch.Tensor:
-        """Map `(B, T, d_in)` + `subject_idx (B,)` -> `(B, T, 1134)`."""
+        # Exact Biophysical Per-Parcel & Per-Subject Multi-Basis HRF Weights (init to pure canonical basis 0!)
+        if self.n_hrf_bases > 1:
+            init_shared = torch.zeros(self.n_hrf_bases, n_parcels)
+            init_shared[0, :] = 1.0
+            self.hrf_parcel_weights = nn.Parameter(init_shared)  # (M_b, P)
+            self.hrf_sub_delta = nn.Parameter(torch.zeros(n_subjects, self.n_hrf_bases, n_parcels))  # (S, M_b, P)
+        else:
+            self.hrf_parcel_weights = None
+            self.hrf_sub_delta = None
+
+    def _project_single(self, h_bold: torch.Tensor, subject_idx: torch.Tensor) -> torch.Tensor:
         h = self.in_norm(h_bold)
         gamma = 1.0 + 0.5 * torch.tanh(self.sub_film_gamma[subject_idx]).unsqueeze(1)  # (B, 1, D)
         beta = self.sub_film_beta[subject_idx].unsqueeze(1)
         h_mod = self.drop(h * gamma + beta)
 
         y_shared = self.shared_head(h_mod)
-        # Batched low-rank subject adaptation: (B, T, D) @ (B, D, r) @ (B, r, P)
         v_s = self.sub_lora_v[subject_idx]
         u_s = self.sub_lora_u[subject_idx]
         y_sub = torch.bmm(torch.bmm(h_mod, v_s), u_s) + self.sub_bias[subject_idx].unsqueeze(1)
         return y_shared + y_sub
+
+    def forward(self, h_bold: torch.Tensor, subject_idx: torch.Tensor) -> torch.Tensor:
+        """Map `(B, T, d_in)` OR `(B, M_b, T, d_in)` + `subject_idx (B,)` -> `(B, T, 1134)`."""
+        if h_bold.ndim == 3:
+            return self._project_single(h_bold, subject_idx)
+
+        bsz, m_b, n_t, dim = h_bold.shape
+        # Normalize each basis independently (basis 0 = canonical, bases 1..M_b-1 = derivatives / pre-action)
+        h_flat = h_bold.reshape(bsz * m_b, n_t, dim)
+        sub_rep = subject_idx.unsqueeze(1).expand(bsz, m_b).reshape(bsz * m_b)
+        y_bases = self._project_single(h_flat, sub_rep).reshape(bsz, m_b, n_t, self.n_parcels)
+
+        if self.hrf_parcel_weights is None or self.hrf_sub_delta is None:
+            return y_bases[:, 0]
+        w_hrf = self.hrf_parcel_weights.unsqueeze(0) + self.hrf_sub_delta[subject_idx]  # (B, M_b, P)
+        return (y_bases * w_hrf.unsqueeze(2).to(y_bases.dtype)).sum(dim=1)  # (B, T, P)
 
 
 class CellToTimelineReadout(nn.Module):
@@ -174,6 +205,9 @@ class SOMABrainModel(nn.Module):
             d_model=d,
             dropout=m.dropout,
             modality_dropout=m.modality_dropout,
+            feature_noise_std=m.feature_noise_std,
+            temporal_cutout_prob=m.temporal_cutout_prob,
+            use_thalamocortical_skip=m.use_thalamocortical_skip,
         )
         self.cell_bank = FlatAsyncBrainCellBank(
             d_model=d,
@@ -208,20 +242,24 @@ class SOMABrainModel(nn.Module):
             ]
         )
         self.cell_readout = CellToTimelineReadout(d_model=d, n_heads=m.n_heads)
+        self.cell_feedback_scale = nn.Parameter(torch.tensor(math.log(math.expm1(0.35))))
+        self.neural_out_dim = 3 * d if m.use_thalamocortical_skip else 2 * d
         self.hrf_bank = BiophysicalHRFBank(
-            d_in=2 * d,
+            d_in=self.neural_out_dim,
             sub_steps_per_tr=cfg.data.sub_steps_per_tr,
             tr=cfg.data.tr,
             n_lags_ticks=m.hrf_lags_ticks,
             n_basis=m.hrf_basis_k,
             future_ticks=m.hrf_future_ticks,
         )
+        n_hrf_bases = self.hrf_bank.num_multi_bases if m.use_per_parcel_hrf else 1
         self.readout = AnatomicalSubjectReadout(
-            d_in=2 * d,
+            d_in=self.neural_out_dim,
             n_parcels=cfg.data.n_parcels,
             n_subjects=len(cfg.data.subjects),
             lora_rank=m.subject_lora_rank,
-            dropout=m.dropout,
+            dropout=m.readout_dropout,
+            n_hrf_bases=n_hrf_bases,
         )
         self.efference_aux: Optional[EfferenceCopyAuxHeads] = (
             EfferenceCopyAuxHeads(d_model=d, motor_dim=cfg.features.motor_dim, lowlevel_dim=cfg.features.lowlevel_dim)
@@ -240,7 +278,7 @@ class SOMABrainModel(nn.Module):
                 dtype=dtype,
             )
         hrf_tail = torch.zeros(
-            (batch_size, max(0, self.hrf_bank.n_lags_ticks - 1), 2 * self.cfg.model.d_model),
+            (batch_size, max(0, self.hrf_bank.n_lags_ticks - 1), self.neural_out_dim),
             device=device,
             dtype=dtype,
         )
@@ -276,42 +314,73 @@ class SOMABrainModel(nn.Module):
         rope_dim = self.core_layers[0].qk_dim
         cos, sin = build_rope_cache(seq_len, rope_dim, device=device, dtype=dtype, base=self.cfg.model.rope_base)
 
-        # Coupled multi-cycle reflection between Fast Sensory-Motor Timeline and Flat-Async Brain Cells
+        # Streaming Causal Multi-Window Living Cells & 3-WL Dynamic Functional Connectivity:
+        #   - Pass 1 runs the full continuous FoX sensory-motor timeline (preserving 60s halflives!).
+        #   - Living Cells (cells_w, E_w) then step CAUSALLY over fixed windows (`cell_window_trs * r`, default 24 ticks ≈ 12s)
+        #     so slow PFC/DMN dynamics truly EVOLVE over gameplay time with ZERO train-vs-eval length mismatch!
+        #   - Optional Cycle 2 injects time-varying top-down cell feedback back into the sensory-motor cortex!
         h_fast = h_in
-        t_cycles = max(1, int(self.cfg.model.t_cycles))
-        for _ in range(t_cycles):
+        k_last = v_last = None
+        for layer in self.core_layers:
+            h_fast, k_last, v_last = layer.forward_timeline(
+                h_fast,
+                cos=cos,
+                sin=sin,
+                cells=cells,
+                cell_log_mass=cell_log_mass,
+                cell_alive=cell_alive,
+            )
+        assert k_last is not None and v_last is not None
+
+        win_trs = int(getattr(self.cfg.model, "cell_window_trs", 0))
+        win_ticks = (win_trs * self.cfg.data.sub_steps_per_tr) if win_trs > 0 else seq_len
+        z_cell_chunks = []
+        for t_s in range(0, seq_len, win_ticks):
+            t_e = min(seq_len, t_s + win_ticks)
             prev_cells = cells
-            k_last = v_last = None
-            for layer in self.core_layers:
-                h_fast, k_last, v_last = layer.forward_timeline(
-                    h_fast,
-                    cos=cos,
-                    sin=sin,
-                    cells=cells,
-                    cell_log_mass=cell_log_mass,
-                    cell_alive=cell_alive,
-                )
-            assert k_last is not None and v_last is not None
+            k_w = k_last[:, :, t_s:t_e, :]
+            v_w = v_last[:, :, t_s:t_e, :]
             cand_cells = cells
             for layer in self.core_layers:
                 cand_cells = layer.forward_cells(
                     cand_cells,
                     cell_log_mass=cell_log_mass,
                     cell_alive=cell_alive,
-                    k_fast=k_last,
-                    v_fast=v_last,
+                    k_fast=k_w,
+                    v_fast=v_w,
                     edges=edges if self.synapse_field is not None else None,
                 )
             cells = self.cell_bank.leaky_update(prev_cells, cand_cells)
             if self.synapse_field is not None:
                 edges = self.synapse_field.update(edges, cells, e0=e0, node_mass=phys_mass)
+            z_w = self.cell_readout(h_fast[:, t_s:t_e, :], cells, cell_log_mass=cell_log_mass, cell_alive=cell_alive)
+            z_cell_chunks.append(z_w)
+        z_cells = torch.cat(z_cell_chunks, dim=1)  # (B, L, D) true time-varying living cell trajectory!
 
-        # Combine Fast Sensory-Motor Stream + Slow/Fast Living Brain Cell Readout in Neural Time (~2.01 Hz)
-        z_cells = self.cell_readout(h_fast, cells, cell_log_mass=cell_log_mass, cell_alive=cell_alive)
-        z_neural = torch.cat([h_fast, z_cells], dim=-1)  # (B, L, 2*D)
+        # Cycle 2 top-down feedback: enrich fast sensory-motor cortex with time-varying living cell trajectory
+        if int(self.cfg.model.t_cycles) >= 2:
+            fb_scale = F.softplus(self.cell_feedback_scale.float()).clamp(max=1.5).to(dtype)
+            h_fast = h_fast + fb_scale * z_cells
+            for layer in self.core_layers:
+                h_fast, _, _ = layer.forward_timeline(
+                    h_fast,
+                    cos=cos,
+                    sin=sin,
+                    cells=None,
+                )
 
-        # Biophysical Causal HRF Convolution -> fMRI BOLD Time (TR = 1.49 s)
-        h_bold, new_hrf_tail = self.hrf_bank(z_neural, prev_tail=carry.hrf_tail)
+        # Dual-Stream Neural Representation: [Fast Associative | Time-Varying Living Cells | Direct Thalamocortical Skip]
+        if self.cfg.model.use_thalamocortical_skip and "_thalamo" in encoded_mods:
+            z_neural = torch.cat([h_fast, z_cells, encoded_mods["_thalamo"]], dim=-1)  # (B, L, 3*D)
+        else:
+            z_neural = torch.cat([h_fast, z_cells], dim=-1)  # (B, L, 2*D)
+
+        # Biophysical Multi-Basis HRF Convolution -> Per-Parcel & Per-Subject Vascular Mixing -> fMRI BOLD!
+        h_bold, new_hrf_tail = self.hrf_bank(
+            z_neural,
+            prev_tail=carry.hrf_tail,
+            return_multi_basis=bool(self.cfg.model.use_per_parcel_hrf),
+        )
         fmri_pred = self.readout(h_bold, subject_idx)
 
         aux_motor = aux_vis = aux_ll = vis_tgt = None
@@ -338,7 +407,7 @@ class SOMABrainModel(nn.Module):
         report = {
             "sensory_encoder": _cnt(self.sensory_encoder),
             "cortex_blocks": _cnt(self.core_layers),
-            "cell_bank_and_readout": _cnt(self.cell_bank) + _cnt(self.cell_readout),
+            "cell_bank_and_readout": _cnt(self.cell_bank) + _cnt(self.cell_readout) + int(self.cell_feedback_scale.numel()),
             "living_synapses_3wl": _cnt(self.synapse_field),
             "biophysical_hrf": _cnt(self.hrf_bank),
             "anatomical_readout": _cnt(self.readout),

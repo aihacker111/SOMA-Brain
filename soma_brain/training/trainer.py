@@ -96,6 +96,8 @@ def train_neural_model(
         excluded_start_trs=cfg.data.excluded_start_trs,
         per_run_zscore=cfg.features.per_run_zscore,
         random_crop=True,
+        ctx_past_trs=cfg.data.ctx_past_trs,
+        ctx_future_trs=cfg.data.ctx_future_trs,
     )
     bs = int(batch_size_override or cfg.training.batch_size)
     epochs = int(epochs_override or cfg.training.epochs)
@@ -130,6 +132,8 @@ def train_neural_model(
     )
 
     total_steps = max(1, epochs * len(train_loader))
+    morph_stop_step = int(total_steps * float(cfg.training.morphogenesis_stop_frac))
+    morph_every = int(cfg.training.morphogenesis_every_steps)
     global_step = 0
     best_r = -1e9
     history: List[Dict[str, Any]] = []
@@ -140,6 +144,7 @@ def train_neural_model(
         model.train()
         ep_loss = ep_r = ep_eff = 0.0
         n_batches = 0
+        morph_events: List[Dict[str, Any]] = []
         k_cur = model.cell_bank.num_alive if hasattr(model, "cell_bank") else 0
 
         pbar = tqdm(
@@ -203,6 +208,35 @@ def train_neural_model(
             ep_eff += stats["eff_loss"]
             n_batches += 1
             global_step += 1
+
+            # Step-level SOMA-LMG v16 Conflict-Gated Pareto Mitosis (`K = 1 -> K* <= 32`)
+            if (
+                cfg.training.morphogenesis_enabled
+                and hasattr(model, "cell_bank")
+                and morph_every > 0
+                and global_step <= morph_stop_step
+                and (global_step % morph_every == 0)
+            ):
+                ev = model.cell_bank.pareto_mitosis(
+                    max_splits=cfg.training.morphogenesis_max_splits_per_event,
+                    eps_noise=1e-3,
+                    min_age=cfg.training.morphogenesis_min_age,
+                    conflict_thresh=cfg.training.morphogenesis_conflict_thresh,
+                )
+                if ev:
+                    morph_events.extend(ev)
+                    reset_cell_moments(opt, model, [int(e["child"]) for e in ev])
+                    ema.sync_prefix(model, "cell_bank.")
+                    k_cur = model.cell_bank.num_alive
+                    pbar.set_description(f"ep {epoch:02d}/{epochs:02d} [K={k_cur:2d}]")
+                    for e in ev:
+                        role = "SLOW" if e.get("is_slow") else "FAST"
+                        tqdm.write(
+                            f"  >>> [MORPHOGENESIS @ step {global_step}] Pareto Mitosis "
+                            f"C{int(e['parent'])} -> (C{int(e['parent'])}, C{int(e['child'])}) [{role} α={e['alpha']:.2f}] | "
+                            f"conflict={e.get('conflict', 0.0):.2f} | K={int(e['num_alive'])} (slow={int(e.get('num_slow', 0))})"
+                        )
+
             pbar.set_postfix(
                 loss=f"{ep_loss / n_batches:.3f}",
                 r=f"{ep_r / n_batches:.3f}",
@@ -211,21 +245,23 @@ def train_neural_model(
             )
         pbar.close()
 
-        # Online Theorem 1 Pareto Mitosis (Morphogenesis) for SOMA-Brain
-        morph_events = []
+        # Legacy epoch-level fallback if `morphogenesis_every_steps <= 0`
         if (
             cfg.training.morphogenesis_enabled
             and hasattr(model, "cell_bank")
+            and morph_every <= 0
             and epoch >= cfg.training.morphogenesis_start_epoch
             and ((epoch - cfg.training.morphogenesis_start_epoch) % max(1, cfg.training.morphogenesis_every_epochs) == 0)
         ):
-            morph_events = model.cell_bank.pareto_mitosis(
+            ev = model.cell_bank.pareto_mitosis(
                 max_splits=cfg.training.morphogenesis_max_splits_per_event,
                 eps_noise=1e-3,
+                min_age=cfg.training.morphogenesis_min_age,
+                conflict_thresh=cfg.training.morphogenesis_conflict_thresh,
             )
-            if morph_events:
-                reset_cell_moments(opt, model, [int(e["child"]) for e in morph_events])
-                # Sync ONLY cell_bank tensors in EMA shadow (preserving EMA history for cortex/readout!)
+            if ev:
+                morph_events.extend(ev)
+                reset_cell_moments(opt, model, [int(e["child"]) for e in ev])
                 ema.sync_prefix(model, "cell_bank.")
 
         # Evaluate EMA shadow on strict OOD validation split
@@ -284,6 +320,10 @@ def train_neural_model(
             f"(best={best_r:.4f}) | {row['sec']:.1f}s",
             flush=True,
         )
+        if is_best and val_res["per_subject_r"]:
+            sub_str = " ".join(f"{k}:{v:.3f}" for k, v in sorted(val_res["per_subject_r"].items()))
+            reg_str = " ".join(f"{k}:{v:.3f}" for k, v in sorted(val_res["region_r"].items()))
+            print(f"    [BEST] subs=[{sub_str}] | regions=[{reg_str}]", flush=True)
 
     summary = {
         "model_type": cfg.model_type,

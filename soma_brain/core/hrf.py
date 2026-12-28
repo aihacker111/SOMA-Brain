@@ -105,9 +105,19 @@ class BiophysicalHRFBank(nn.Module):
         if self.future_ticks > 0:
             # Pad zeros on future taps (right side of Conv1d kernel) so canonical basis stays 100% causal at init!
             basis = F.pad(past_basis, (0, self.future_ticks), value=0.0)
+            # Explicit 4th anticipatory readiness-potential basis covering pre-action ticks (-2.0s .. 0s)!
+            fut_t = torch.arange(1, self.future_ticks + 1, dtype=torch.float32) * float(dt)
+            fut_bump = torch.exp(-0.5 * ((fut_t - 0.75) / 0.65).pow(2))
+            fut_bump = fut_bump / fut_bump.sum().clamp(min=1e-6)
+            fut_row = torch.zeros((1, self.total_taps), dtype=torch.float32)
+            fut_row[0, self.n_lags_ticks :] = fut_bump
+            multi_basis = torch.cat([basis, fut_row], dim=0)  # (n_basis + 1, total_taps)
         else:
             basis = past_basis
-        self.register_buffer("hrf_basis", basis, persistent=True)  # (K_b, total_taps)
+            multi_basis = past_basis
+        self.register_buffer("hrf_basis", basis, persistent=True)              # (K_b, total_taps)
+        self.register_buffer("hrf_multi_basis", multi_basis, persistent=True)  # (M_b, total_taps)
+        self.num_multi_bases = int(multi_basis.shape[0])
 
         # Per-channel combination of canonical + temporal-deriv + dispersion-deriv (init to pure canonical HRF!)
         init_w = torch.zeros(self.d_in, self.n_basis)
@@ -123,16 +133,32 @@ class BiophysicalHRFBank(nn.Module):
         res_w = 0.25 * torch.sigmoid(self.residual_scale)
         return (base_k + res_w * self.residual_kernel).unsqueeze(1)
 
+    def multi_basis_kernels(self) -> torch.Tensor:
+        """Return `(D * M_b, 1, total_taps)` separate biophysical basis kernels for per-parcel/per-subject HRF mixing.
+
+        Basis 0 includes the learned per-channel fine residual tap; bases 1..M_b-1 provide exact orthogonal
+        temporal-shift (d/dt), dispersion-width (d/dd), and pre-action anticipatory readiness responses!
+        """
+        m_b = self.num_multi_bases
+        res_w = 0.25 * torch.sigmoid(self.residual_scale)
+        # Expand shared basis `(1, M_b, total_taps)` -> `(D, M_b, total_taps)` and add residual to canonical basis 0
+        k = self.hrf_multi_basis.unsqueeze(0).expand(self.d_in, m_b, self.total_taps).clone()
+        k[:, 0, :] = (self.basis_weights @ self.hrf_basis) + res_w * self.residual_kernel
+        return k.reshape(self.d_in * m_b, 1, self.total_taps)
+
     def forward(
         self,
         x_neural: torch.Tensor,
         prev_tail: Optional[torch.Tensor] = None,
+        return_multi_basis: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Convolve neural trajectory `(B, L, D)` into TR-aligned BOLD `(B, T, D)`.
+        """Convolve neural trajectory `(B, L, D)` into TR-aligned BOLD `(B, T, D)` or `(B, M_b, T, D)`.
 
         Args:
           x_neural:  `(B, L, D)` neural-time latents where `L = T * sub_steps_per_tr`.
           prev_tail: optional `(B, n_lags - 1, D)` tail from preceding chunk for seamless continuous runs.
+          return_multi_basis: when True, returns all `M_b` biophysical HRF basis responses `(B, M_b, T, D)`
+            so downstream per-parcel/per-subject readout learns exact custom latency & dispersion!
         """
         bsz, seq_len, dim = x_neural.shape
         r = self.sub_steps_per_tr
@@ -159,7 +185,18 @@ class BiophysicalHRFBank(nn.Module):
         )
 
         # Depthwise temporal convolution (fp32 for numeric stability under bf16 AMP)
+        x_t = x_cat.transpose(1, 2).float()  # (B, D, L_pad)
+        if return_multi_basis:
+            m_b = self.num_multi_bases
+            kernels = self.multi_basis_kernels().to(device=x_neural.device, dtype=torch.float32)  # (D*M_b, 1, K)
+            y_ticks = F.conv1d(x_t, kernels, groups=dim)  # (B, D*M_b, L)
+            y_tr = y_ticks[:, :, (r - 1) :: r]  # (B, D*M_b, T)
+            n_tr = y_tr.shape[-1]
+            # Reshape -> (B, D, M_b, T) -> (B, M_b, T, D)
+            y_multi = y_tr.reshape(bsz, dim, m_b, n_tr).permute(0, 2, 3, 1).to(x_neural.dtype)
+            return y_multi, new_tail
+
         kernels = self.effective_kernels().to(device=x_neural.device, dtype=torch.float32)
-        y_ticks = F.conv1d(x_cat.transpose(1, 2).float(), kernels, groups=dim)  # (B, D, L)
+        y_ticks = F.conv1d(x_t, kernels, groups=dim)  # (B, D, L)
         y_tr = y_ticks[:, :, (r - 1) :: r].transpose(1, 2).to(x_neural.dtype)  # (B, T, D)
         return y_tr, new_tail

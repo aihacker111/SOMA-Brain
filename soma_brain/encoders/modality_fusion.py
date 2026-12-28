@@ -69,9 +69,15 @@ class MultimodalSensoryEncoder(nn.Module):
         d_model: int = 256,
         dropout: float = 0.10,
         modality_dropout: Optional[Dict[str, float]] = None,
+        feature_noise_std: float = 0.0,
+        temporal_cutout_prob: float = 0.0,
+        use_thalamocortical_skip: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
+        self.feature_noise_std = float(max(0.0, feature_noise_std))
+        self.temporal_cutout_prob = float(max(0.0, temporal_cutout_prob))
+        self.use_thalamocortical_skip = bool(use_thalamocortical_skip)
         self.modality_dropout = dict(
             modality_dropout
             or {
@@ -109,6 +115,33 @@ class MultimodalSensoryEncoder(nn.Module):
         nn.init.constant_(self.fuse_gate.bias, 1.0)
         self.out_norm = RMSNorm(d_model)
 
+        # Dual-Stream Thalamocortical Direct Pathway: strictly segregated non-overlapping sensory/motor channels
+        # bypassing the 256-d associative attention bottleneck directly into multi-basis HRF -> V1/A1/M1 readout!
+        if self.use_thalamocortical_skip:
+            # Partition `d_model` (256) orthogonally across all 6 streams: 96 + 48 + 32 + 32 + 24 + 24 = 256
+            d_vis = (d_model * 3) // 8
+            d_aud = (d_model * 3) // 16
+            d_mot = d_model // 8
+            d_ll = d_model // 8
+            d_act = (d_model - d_vis - d_aud - d_mot - d_ll) // 2
+            d_evt = d_model - d_vis - d_aud - d_mot - d_ll - d_act
+            self._thalamo_dims = {
+                "vis": d_vis,
+                "aud": d_aud,
+                "motor": d_mot,
+                "lowlevel": d_ll,
+                "action_sem": d_act,
+                "event_sem": d_evt,
+            }
+            self.thalamo_projs = nn.ModuleDict(
+                {name: nn.Linear(d_model, dim_m, bias=False) for name, dim_m in self._thalamo_dims.items()}
+            )
+            self.thalamo_norm = RMSNorm(d_model)
+        else:
+            self._thalamo_dims = {}
+            self.thalamo_projs = None
+            self.thalamo_norm = None
+
     def forward(
         self,
         streams: Dict[str, torch.Tensor],
@@ -127,7 +160,10 @@ class MultimodalSensoryEncoder(nn.Module):
         active_flags: Dict[str, torch.Tensor] = {}
         for name in MODALITY_ORDER:
             if name in streams and streams[name] is not None:
-                h_m = self.encoders[name](streams[name].to(device=device, dtype=dtype))
+                x_in = streams[name].to(device=device, dtype=dtype)
+                if self.training and self.feature_noise_std > 0.0 and name in ("vis", "aud", "lowlevel"):
+                    x_in = x_in + torch.randn_like(x_in) * self.feature_noise_std
+                h_m = self.encoders[name](x_in)
                 keep = torch.ones((bsz, 1, 1), device=device, dtype=dtype)
                 if present_mask is not None and name in present_mask:
                     keep = keep * present_mask[name].to(device=device, dtype=dtype).view(bsz, 1, 1)
@@ -155,10 +191,27 @@ class MultimodalSensoryEncoder(nn.Module):
                 )
 
         fused = torch.zeros((bsz, seq_len, self.d_model), device=device, dtype=dtype)
+        thalamo_parts = []
         for name in MODALITY_ORDER:
             k_m = active_flags[name]
             miss = self.missing_tokens[name].to(device=device, dtype=dtype)
-            fused = fused + k_m * encoded[name] + (1.0 - k_m) * miss
+            gated_m = k_m * encoded[name] + (1.0 - k_m) * miss
+            fused = fused + gated_m
+            if self.thalamo_projs is not None:
+                thalamo_parts.append(self.thalamo_projs[name](gated_m))
+
+        # Short temporal blink cutout during training (forces FoX + Streaming Cells to interpolate smoothly!)
+        if self.training and self.temporal_cutout_prob > 0.0 and seq_len >= 12:
+            blink_mask = torch.ones((bsz, seq_len, 1), device=device, dtype=dtype)
+            for bi in range(bsz):
+                if float(torch.rand(()).item()) < self.temporal_cutout_prob:
+                    cut_len = int(torch.randint(2, 6, ()).item())
+                    t_c = int(torch.randint(0, seq_len - cut_len + 1, ()).item())
+                    blink_mask[bi, t_c : t_c + cut_len, :] = 0.0
+            fused = fused * blink_mask
+
+        if self.thalamo_projs is not None and self.thalamo_norm is not None:
+            encoded["_thalamo"] = self.thalamo_norm(torch.cat(thalamo_parts, dim=-1))
 
         fused_n = self.fuse_norm(fused)
         fused = fused + self.fuse_proj(fused_n) * torch.sigmoid(self.fuse_gate(fused_n))

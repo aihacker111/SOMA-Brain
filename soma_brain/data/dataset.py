@@ -102,12 +102,17 @@ class BrainChunkDataset(Dataset):
         per_run_zscore: bool = True,
         random_crop: bool = True,
         ram_cache: bool = True,
+        ctx_past_trs: int = 0,
+        ctx_future_trs: int = 0,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.recordings = [r for r in recordings if r["n_trs"] > excluded_start_trs]
         self.subject_to_idx = {s: i for i, s in enumerate(subjects)}
         self.sub_steps_per_tr = int(sub_steps_per_tr)
         self.chunk_trs = int(chunk_trs)
+        self.ctx_past_trs = max(0, int(ctx_past_trs))
+        self.ctx_future_trs = max(0, int(ctx_future_trs))
+        self.total_trs = self.ctx_past_trs + self.chunk_trs + self.ctx_future_trs
         self.excluded_start_trs = int(excluded_start_trs)
         self.per_run_zscore = bool(per_run_zscore)
         self.random_crop = bool(random_crop)
@@ -154,32 +159,42 @@ class BrainChunkDataset(Dataset):
             start_tr = int(np.random.randint(0, n_trs - self.chunk_trs + 1))
 
         end_tr = min(n_trs, start_tr + self.chunk_trs)
-        actual_trs = end_tr - start_tr
-        pad_trs = self.chunk_trs - actual_trs
+        actual_core_trs = end_tr - start_tr
+
+        # Exact Context-Padded Slicing: fetch real past HRF history (`ctx_past_trs=12` ≈ 18s) and real future
+        # anticipatory lookahead (`ctx_future_trs=2` ≈ 3s), padding ONLY at true video start/end boundaries!
+        win_start = start_tr - self.ctx_past_trs
+        win_end = start_tr + self.chunk_trs + self.ctx_future_trs
+        left_pad = max(0, -win_start)
+        right_pad = max(0, win_end - n_trs)
+        src_start = max(0, win_start)
+        src_end = min(n_trs, win_end)
 
         r = self.sub_steps_per_tr
-        t0_tick = start_tr * r
-        t1_tick = end_tr * r
+        t0_tick = src_start * r
+        t1_tick = src_end * r
 
         item: Dict[str, torch.Tensor] = {}
         for mod in MODALITY_ORDER:
             seg = arrays[mod][t0_tick:t1_tick].astype(np.float32, copy=False)
-            if pad_trs > 0:
-                seg = np.pad(seg, ((0, pad_trs * r), (0, 0)), mode="constant")
+            if left_pad > 0 or right_pad > 0:
+                seg = np.pad(seg, ((left_pad * r, right_pad * r), (0, 0)), mode="constant")
             item[mod] = torch.from_numpy(seg)
 
-        fmri = arrays["fmri"][start_tr:end_tr]
-        if pad_trs > 0:
-            fmri = np.pad(fmri, ((0, pad_trs), (0, 0)), mode="constant")
+        fmri = arrays["fmri"][src_start:src_end]
+        if left_pad > 0 or right_pad > 0:
+            fmri = np.pad(fmri, ((left_pad, right_pad), (0, 0)), mode="constant")
         item["fmri"] = torch.from_numpy(fmri)
 
-        # Valid TR mask: strictly excludes the first `excluded_start_trs` (6 TRs) of each recording AND padding!
-        valid = np.ones((self.chunk_trs,), dtype=bool)
-        if actual_trs < self.chunk_trs:
-            valid[actual_trs:] = False
+        # Valid TR mask: strictly scores ONLY the interior core `[ctx_past_trs : ctx_past_trs + actual_core_trs]`
+        # (and excludes the first `excluded_start_trs=6` TRs of every video), so 100% of scored TRs have FULL HRF history!
+        valid = np.zeros((self.total_trs,), dtype=bool)
+        core_lo = self.ctx_past_trs
+        core_hi = self.ctx_past_trs + actual_core_trs
+        valid[core_lo:core_hi] = True
         if start_tr < self.excluded_start_trs:
-            excl_local = min(actual_trs, self.excluded_start_trs - start_tr)
-            valid[:excl_local] = False
+            excl_local = min(actual_core_trs, self.excluded_start_trs - start_tr)
+            valid[core_lo : core_lo + excl_local] = False
         item["valid_mask"] = torch.from_numpy(valid)
         item["subject_idx"] = torch.tensor(self.subject_to_idx[rec["subject"]], dtype=torch.long)
         return item

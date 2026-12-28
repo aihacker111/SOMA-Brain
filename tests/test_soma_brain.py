@@ -84,8 +84,8 @@ def test_theorem1_exact_zero_shock_pareto_mitosis() -> None:
     with torch.no_grad():
         out_before = model(streams, sub_idx, return_aux=True)
 
-    # Split cell 2 -> (2, 12) with eps_noise=0.0 -> EXACT Theorem 1 conservation!
-    events = model.cell_bank.pareto_mitosis(max_splits=1, eps_noise=0.0, parent_idx=2)
+    # Split zygote cell 0 -> (0, 1) and then cell 1 -> (1, 2) with eps_noise=0.0 -> EXACT Theorem 1 conservation!
+    events = model.cell_bank.pareto_mitosis(max_splits=1, eps_noise=0.0, parent_idx=0)
     assert len(events) == 1
     assert model.cell_bank.num_alive == cfg.model.n_cells_init + 1
 
@@ -93,7 +93,15 @@ def test_theorem1_exact_zero_shock_pareto_mitosis() -> None:
         out_after = model(streams, sub_idx, return_aux=True)
 
     max_diff = (out_before.fmri_pred - out_after.fmri_pred).abs().max().item()
-    assert max_diff < 1e-5, f"Theorem 1 Zero-Shock Split violated! max_diff={max_diff:.2e}"
+    assert max_diff < 1e-5, f"Theorem 1 Zero-Shock Split (1->2) violated! max_diff={max_diff:.2e}"
+
+    # Verify second split from a newly created child cell also preserves bit-for-bit invariance!
+    events2 = model.cell_bank.pareto_mitosis(max_splits=1, eps_noise=0.0, parent_idx=int(events[0]["child"]))
+    assert len(events2) == 1
+    with torch.no_grad():
+        out_after2 = model(streams, sub_idx, return_aux=True)
+    max_diff2 = (out_before.fmri_pred - out_after2.fmri_pred).abs().max().item()
+    assert max_diff2 < 1e-5, f"Theorem 1 Zero-Shock Split (2->3) violated! max_diff={max_diff2:.2e}"
 
 
 def test_biophysical_hrf_strict_causality_and_chunk_continuity() -> None:
@@ -228,6 +236,9 @@ def test_end_to_end_synthetic_logo_ood_training_and_baselines() -> None:
         c.model.n_kv_heads = 2
         c.model.mlp_hidden = 128
         c.model.subject_lora_rank = 8
+        c.training.morphogenesis_every_steps = 10
+        c.training.morphogenesis_min_age = 4
+        c.training.morphogenesis_stop_frac = 1.0
         c.training.morphogenesis_start_epoch = 1
         c.training.morphogenesis_every_epochs = 1
         c.ridge.vis_pca_dim = 16
@@ -250,3 +261,76 @@ def test_end_to_end_synthetic_logo_ood_training_and_baselines() -> None:
         assert np.isfinite(t_res["best_val_ood_r"])
         # Verify SOMA actually grew living cells via online Pareto Mitosis during training!
         assert s_res["final_epoch"]["num_cells"] > soma_cfg.model.n_cells_init
+
+
+def test_v2_streaming_cells_context_padding_and_k1_conflict_mitosis() -> None:
+    """Verify SOMA-Brain v2 upgrades:
+      1. Exact context-padded chunking (`12 past + 40 core + 2 future`) with strictly interior `valid_mask`.
+      2. Multi-basis 4-tap HRF strict causality (`future_ticks=0`) & per-parcel/per-subject mixing.
+      3. `K = 1 -> K*` conflict-gated Pareto Mitosis maintaining `slow_cell_frac` quota & autonomous halt!
+    """
+    from soma_brain.data.dataset import BrainChunkDataset
+
+    torch.manual_seed(17)
+    cfg = load_config(REPO_ROOT / "configs" / "soma_brain_5m.yaml")
+    assert cfg.model.n_cells_init == 1
+    assert cfg.model.use_thalamocortical_skip is True
+    assert cfg.model.use_per_parcel_hrf is True
+
+    # 1. Verify exact 4-basis HRF shape & strict causality when future_ticks=0
+    hrf_c = BiophysicalHRFBank(d_in=8, sub_steps_per_tr=3, tr=1.49, n_lags_ticks=36, n_basis=3, future_ticks=0)
+    x_seq = torch.randn(2, 60, 8)
+    y_m, _ = hrf_c(x_seq, return_multi_basis=True)
+    assert y_m.shape == (2, 3, 20, 8)
+    x_pert = x_seq.clone()
+    x_pert[:, 30:, :] += 5.0
+    y_mp, _ = hrf_c(x_pert, return_multi_basis=True)
+    assert (y_m[:, :, :10, :] - y_mp[:, :, :10, :]).abs().max().item() == 0.0
+
+    # 2. Verify context-padded BrainChunkDataset masks past & future context TRs strictly
+    with tempfile.TemporaryDirectory() as tmp:
+        feat_small = FeatureConfig(vis_dim=32, aud_dim=16, motor_dim=16, action_sem_dim=16, event_sem_dim=17, lowlevel_dim=12)
+        cdir = Path(tmp) / "cache"
+        generate_synthetic_algonauts_cache(cdir, feat_cfg=feat_small, n_parcels=64, seed=13)
+        import json
+
+        with open(cdir / "manifest.json", "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        tr_recs, _ = split_manifest(manifest["recordings"], split_name="logo_shinobi")
+        ds = BrainChunkDataset(
+            cdir, tr_recs, chunk_trs=20, excluded_start_trs=6, ctx_past_trs=12, ctx_future_trs=2, random_crop=False
+        )
+        sample = ds[0]
+        assert sample["fmri"].shape == (34, 64)
+        assert sample["vis"].shape == (34 * 3, 32)
+        vm = sample["valid_mask"]
+        assert not bool(vm[:12].any()), "Past context TRs must be masked out of loss!"
+        assert not bool(vm[-2:].any()), "Future context TRs must be masked out of loss!"
+        assert bool(vm[18:32].all()), "Interior post-excluded core TRs must be scored!"
+
+    # 3. Verify K=1 -> K* conflict-gated mitosis enforces slow_cell_frac and halts when conflict < threshold!
+    model = SOMABrainModel(cfg)
+    bank = model.cell_bank
+    assert bank.num_alive == 1
+    with torch.no_grad():
+        bank.cell_age[0] = 200
+        bank.stress_ema[0] = 1.0
+        bank.conflict_ema[0] = 0.45
+    # Bootstrap K=1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 with high conflict
+    for _ in range(7):
+        with torch.no_grad():
+            alive = bank.alive_mask
+            bank.cell_age[alive] = 200
+            bank.stress_ema[alive] = 1.0
+            bank.conflict_ema[alive] = 0.45
+        ev = bank.pareto_mitosis(max_splits=1, eps_noise=1e-3, min_age=100, conflict_thresh=0.12)
+        assert len(ev) == 1
+    assert bank.num_alive == 8
+    assert bank.num_slow_alive >= 2, f"Expected ~25% slow cells at K=8, got {bank.num_slow_alive}"
+
+    # Now drop conflict below threshold -> mitosis MUST autonomously halt at K*=8!
+    with torch.no_grad():
+        bank.cell_age[bank.alive_mask] = 200
+        bank.conflict_ema.fill_(0.03)
+    ev_halt = bank.pareto_mitosis(max_splits=1, eps_noise=1e-3, min_age=100, conflict_thresh=0.12)
+    assert len(ev_halt) == 0 and bank.num_alive == 8, "Mitosis failed to halt autonomously when conflict < threshold!"
