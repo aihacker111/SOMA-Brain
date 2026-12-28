@@ -60,6 +60,7 @@ def encode_text_descriptions(
         return np.zeros((0, dim), dtype=np.float32)
 
     if backend == "minilm":
+        emb = None
         try:
             from sentence_transformers import SentenceTransformer
 
@@ -69,9 +70,30 @@ def encode_text_descriptions(
                 device="cpu",
             )
             emb = enc.encode(descriptions, convert_to_numpy=True, show_progress_bar=False).astype(np.float32)
-        except Exception as exc:
-            print(f"  [extract] sentence-transformers unavailable ({exc}); falling back to deterministic hash embeddings")
-            emb = _hash_text_embeddings(descriptions, dim=dim)
+        except Exception:
+            # Pure `transformers` fallback (avoids sentence-transformers -> pyarrow NumPy-2.0 conflicts!)
+            try:
+                import torch
+                import torch.nn.functional as F
+                from transformers import AutoModel, AutoTokenizer
+
+                mid = "sentence-transformers/all-MiniLM-L6-v2"
+                rev = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+                tok = AutoTokenizer.from_pretrained(mid, revision=rev)
+                mdl = AutoModel.from_pretrained(mid, revision=rev).eval()
+                encoded = tok(descriptions, padding=True, truncation=True, return_tensors="pt")
+                with torch.no_grad():
+                    out = mdl(**encoded)
+                    mask = encoded["attention_mask"].unsqueeze(-1).expand(out.last_hidden_state.size()).float()
+                    pooled = (out.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+                    emb = F.normalize(pooled, p=2, dim=1).cpu().numpy().astype(np.float32)
+                print("  [extract] Loaded all-MiniLM-L6-v2 via pure transformers (exact mean-pool parity!)", flush=True)
+            except Exception as exc:
+                print(
+                    f"  [extract] all-MiniLM-L6-v2 unavailable ({exc}); falling back to deterministic hash embeddings",
+                    flush=True,
+                )
+                emb = _hash_text_embeddings(descriptions, dim=dim)
     else:
         emb = _hash_text_embeddings(descriptions, dim=dim)
 
