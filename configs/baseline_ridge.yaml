@@ -1,0 +1,20 @@
+# Fast Per-Parcel Banded Ridge Baseline (PyTorch/NumPy SVD Closed-Form, Zero Sklearn Required)
+model_type: ridge_baseline
+
+data:
+  data_dir: /Users/tinvo0908/Desktop/algonauts_2027.competitors
+  cache_dir: cache/features
+  tr: 1.49
+  sub_steps_per_tr: 3
+  excluded_start_trs: 6
+  n_parcels: 1134
+  subjects: [sub-01, sub-02, sub-03, sub-05, sub-06]
+
+ridge:
+  hrf_delay_trs: 3           # Matches official challenge baseline (3 TRs = 4.47s)
+  stimulus_window_trs: 4     # Matches official challenge baseline (4 consecutive TRs)
+  alphas: [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0]
+  per_parcel_alpha: true     # Stronger than official shared-alpha RidgeCV!
+  n_folds: 5
+  vis_pca_dim: 128
+  aud_pca_dim: 32

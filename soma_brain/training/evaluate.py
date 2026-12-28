@@ -1,0 +1,253 @@
+"""Exact Codabench 1,134-Parcel Evaluation, Anatomical Network Breakdown & Submission Packager.
+
+Matches `algonauts_2027.competitors/code/challenge_baseline_model/03_encoding_model_testing/01_test_encoding.py`:
+  - Excludes the first `excluded_start_trs = 6` fMRI TRs of EVERY gameplay video from scoring.
+  - Concatenates predictions and targets across all recordings per subject.
+  - Computes Pearson's `r` separately for each of the 1,134 parcels, then averages across parcels and subjects.
+  - Reports anatomical breakdown across Cortical 7 Yeo networks (996), Tian Subcortical (50), and Nettekoven Cerebellum (88).
+"""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+from ..config import ALL_SUBJECTS, N_PARCELS
+from ..data.dataset import load_recording_arrays
+from ..encoders.modality_fusion import MODALITY_ORDER
+
+
+def pearson_r_columns(y_true: np.ndarray, y_pred: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    """Exact vectorized Pearson's `r` per parcel column `(P,)`."""
+    yt = np.asarray(y_true, dtype=np.float64)
+    yp = np.asarray(y_pred, dtype=np.float64)
+    yt = yt - yt.mean(axis=0, keepdims=True)
+    yp = yp - yp.mean(axis=0, keepdims=True)
+    num = (yt * yp).sum(axis=0)
+    den = np.sqrt((yt * yt).sum(axis=0) * (yp * yp).sum(axis=0))
+    r = np.where(den > eps, num / np.maximum(den, eps), 0.0)
+    return np.nan_to_num(r, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+@torch.no_grad()
+def predict_recording_continuous(
+    model: nn.Module,
+    arrays: Dict[str, np.ndarray],
+    subject_idx: int,
+    sub_steps_per_tr: int = 3,
+    chunk_trs: int = 40,
+    device: torch.device = torch.device("cpu"),
+    amp_dtype: Optional[torch.dtype] = None,
+) -> np.ndarray:
+    """Run model sequentially across a full recording carrying `(cells, edges, hrf_tail)` smoothly!"""
+    model.eval()
+    r = int(sub_steps_per_tr)
+    n_ticks = int(arrays["motor"].shape[0])
+    n_trs = n_ticks // r
+    sub_t = torch.tensor([subject_idx], device=device, dtype=torch.long)
+
+    carry = None
+    preds: List[np.ndarray] = []
+    pos_tr = 0
+    while pos_tr < n_trs:
+        end_tr = min(n_trs, pos_tr + chunk_trs)
+        t0, t1 = pos_tr * r, end_tr * r
+        streams = {
+            mod: torch.from_numpy(arrays[mod][t0:t1]).unsqueeze(0).to(device)
+            for mod in MODALITY_ORDER
+            if mod in arrays
+        }
+        if amp_dtype is not None and device.type == "cuda":
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                out = model(streams, sub_t, carry=carry, return_aux=False)
+        else:
+            out = model(streams, sub_t, carry=carry, return_aux=False)
+        preds.append(out.fmri_pred[0].float().cpu().numpy())
+        carry = out.carry.detach()
+        pos_tr = end_tr
+
+    return np.concatenate(preds, axis=0).astype(np.float32)
+
+
+def load_parcel_groups(parcel_tsv: Optional[str | Path] = None, n_parcels: int = N_PARCELS) -> Dict[str, np.ndarray]:
+    """Return index masks for Cortical (7 Yeo), Subcortical (Tian), and Cerebellum (Nettekoven)."""
+    if parcel_tsv is not None and Path(parcel_tsv).is_file():
+        df = pd.read_csv(parcel_tsv, sep="\t")
+        # Identify name column robustly
+        name_col = next((c for c in ("name", "label", "Name", "region") if c in df.columns), df.columns[-1])
+        names = [str(x) for x in df[name_col].tolist()[:n_parcels]]
+        groups: Dict[str, List[int]] = {}
+        for idx, nm in enumerate(names):
+            low = nm.lower()
+            if "vis" in low and ("7networks" in low or "lh_" in low or "rh_" in low):
+                groups.setdefault("Cortex_Visual", []).append(idx)
+            elif "sommot" in low:
+                groups.setdefault("Cortex_SomMot", []).append(idx)
+            elif "dorsattn" in low:
+                groups.setdefault("Cortex_DorsAttn", []).append(idx)
+            elif "salventattn" in low:
+                groups.setdefault("Cortex_SalVentAttn", []).append(idx)
+            elif "limbic" in low:
+                groups.setdefault("Cortex_Limbic", []).append(idx)
+            elif "cont" in low and ("7networks" in low or "lh_" in low or "rh_" in low):
+                groups.setdefault("Cortex_Control_PFC", []).append(idx)
+            elif "default" in low:
+                groups.setdefault("Cortex_Default_DMN", []).append(idx)
+            elif any(k in low for k in ("cereb", "nettekoven", "cb_", "m1_", "d1_", "d2_", "d3_", "d4_")):
+                groups.setdefault("Cerebellum_Nettekoven", []).append(idx)
+            else:
+                groups.setdefault("Subcortical_Tian", []).append(idx)
+        return {k: np.asarray(v, dtype=int) for k, v in groups.items() if v}
+
+    # Exact canonical CNeuroMod 2026 contiguous ordering fallback (996 Schaefer + 50 Tian + 88 Nettekoven)
+    if n_parcels == 1134:
+        return {
+            "Cortex_Schaefer_996": np.arange(0, 996, dtype=int),
+            "Subcortical_Tian_50": np.arange(996, 1046, dtype=int),
+            "Cerebellum_Nettekoven_88": np.arange(1046, 1134, dtype=int),
+        }
+    return {"All_Parcels": np.arange(0, n_parcels, dtype=int)}
+
+
+def evaluate_predictions_exact(
+    preds_by_sub: Dict[str, Dict[str, np.ndarray]],
+    targets_by_sub: Dict[str, Dict[str, np.ndarray]],
+    excluded_start_trs: int = 6,
+    parcel_tsv: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Compute exact Algonauts 2027 Pearson `r` per parcel, per subject, and anatomical region breakdown."""
+    per_sub_r: Dict[str, np.ndarray] = {}
+    per_sub_mean: Dict[str, float] = {}
+    n_parcels = N_PARCELS
+
+    for sub, rec_targets in sorted(targets_by_sub.items()):
+        yt_list, yp_list = [], []
+        rec_preds = preds_by_sub.get(sub, {})
+        for rec_id, y_true in sorted(rec_targets.items()):
+            if rec_id not in rec_preds:
+                continue
+            y_pred = rec_preds[rec_id]
+            n_t = min(len(y_true), len(y_pred))
+            if n_t <= excluded_start_trs + 1:
+                continue
+            yt_list.append(y_true[excluded_start_trs:n_t])
+            yp_list.append(y_pred[excluded_start_trs:n_t])
+        if not yt_list:
+            continue
+        yt_cat = np.concatenate(yt_list, axis=0)
+        yp_cat = np.concatenate(yp_list, axis=0)
+        n_parcels = yt_cat.shape[1]
+        r_vec = pearson_r_columns(yt_cat, yp_cat)
+        per_sub_r[sub] = r_vec
+        per_sub_mean[sub] = float(np.mean(r_vec))
+
+    if not per_sub_r:
+        return {"overall_r": 0.0, "per_subject_r": {}, "region_r": {}, "parcel_r": np.zeros(n_parcels, dtype=np.float32)}
+
+    avg_parcel_r = np.mean(np.stack(list(per_sub_r.values()), axis=0), axis=0)
+    overall_r = float(np.mean(list(per_sub_mean.values())))
+
+    groups = load_parcel_groups(parcel_tsv=parcel_tsv, n_parcels=n_parcels)
+    region_r = {name: float(np.mean(avg_parcel_r[idxs])) for name, idxs in groups.items() if len(idxs) > 0}
+
+    return {
+        "overall_r": overall_r,
+        "per_subject_r": per_sub_mean,
+        "region_r": region_r,
+        "parcel_r": avg_parcel_r.astype(np.float32),
+    }
+
+
+@torch.no_grad()
+def evaluate_model_on_manifest(
+    model: nn.Module,
+    cache_dir: str | Path,
+    recordings: List[Dict[str, Any]],
+    subjects: Sequence[str] = ALL_SUBJECTS,
+    sub_steps_per_tr: int = 3,
+    chunk_trs: int = 40,
+    excluded_start_trs: int = 6,
+    per_run_zscore: bool = True,
+    device: torch.device = torch.device("cpu"),
+    amp_dtype: Optional[torch.dtype] = None,
+    parcel_tsv: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Predict all validation recordings continuously and score via exact Algonauts 2027 protocol."""
+    sub_to_idx = {s: i for i, s in enumerate(subjects)}
+    preds_by_sub: Dict[str, Dict[str, np.ndarray]] = {}
+    targets_by_sub: Dict[str, Dict[str, np.ndarray]] = {}
+
+    for rec in recordings:
+        if not rec.get("has_fmri", False):
+            continue
+        sub = rec["subject"]
+        if sub not in sub_to_idx:
+            continue
+        arrays = load_recording_arrays(cache_dir, rec, per_run_zscore=per_run_zscore)
+        y_pred = predict_recording_continuous(
+            model,
+            arrays,
+            subject_idx=sub_to_idx[sub],
+            sub_steps_per_tr=sub_steps_per_tr,
+            chunk_trs=chunk_trs,
+            device=device,
+            amp_dtype=amp_dtype,
+        )
+        preds_by_sub.setdefault(sub, {})[rec["recording_id"]] = y_pred
+        targets_by_sub.setdefault(sub, {})[rec["recording_id"]] = arrays["fmri"]
+
+    return evaluate_predictions_exact(
+        preds_by_sub, targets_by_sub, excluded_start_trs=excluded_start_trs, parcel_tsv=parcel_tsv
+    )
+
+
+def pack_codabench_submission(
+    preds_by_sub: Dict[str, Dict[str, np.ndarray]],
+    template_tsv_path: str | Path,
+    out_dir: str | Path,
+    n_parcels: int = N_PARCELS,
+    tag: str = "soma_brain_5m",
+    npy_filename: str = "submission.npy",
+) -> Path:
+    """Validate predictions against `submission_template.tsv` and write flat `.npy` + Codabench `.zip`."""
+    np_major = int(str(np.__version__).split(".")[0])
+    if np_major >= 2:
+        print(
+            f"  [pack-submission WARNING] Detected NumPy {np.__version__} (>=2.0). "
+            "If Codabench runs NumPy 1.x, install `numpy<2` in your submission env before packing `.npy`!",
+            flush=True,
+        )
+    tpl = pd.read_csv(template_tsv_path, sep="\t")
+    formatted: Dict[str, Dict[str, np.ndarray]] = {}
+    for row in tpl.itertuples():
+        sub = str(row.subject)
+        rec_id = str(row.recording_id)
+        n_rows = int(row.n_rows)
+        arr = preds_by_sub.get(sub, {}).get(rec_id)
+        if arr is None:
+            raise ValueError(f"Missing prediction for ({sub}, {rec_id}) required by {template_tsv_path}")
+        arr32 = np.asarray(arr, dtype=np.float32)
+        if arr32.shape != (n_rows, n_parcels):
+            if arr32.shape[0] > n_rows and arr32.shape[1] == n_parcels:
+                arr32 = arr32[:n_rows]
+            else:
+                raise ValueError(f"Shape mismatch for {rec_id}: got {arr32.shape}, expected ({n_rows}, {n_parcels})")
+        if not np.isfinite(arr32).all():
+            raise ValueError(f"Non-finite values (NaN/Inf) found in prediction for {rec_id}")
+        formatted.setdefault(sub, {})[rec_id] = arr32
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    npy_path = out_root / npy_filename
+    np.save(str(npy_path), formatted)
+
+    zip_path = out_root / f"submission_{tag}.zip"
+    with zipfile.ZipFile(str(zip_path), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(str(npy_path), arcname=npy_path.name)
+    return zip_path

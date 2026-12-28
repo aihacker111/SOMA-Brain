@@ -1,0 +1,92 @@
+# SOMA-Brain v16 (<= 5,000,000 trainable parameters) for Algonauts Project 2027
+model_type: soma_brain
+param_cap: 5000000
+
+data:
+  data_dir: /Users/tinvo0908/Desktop/algonauts_2027.competitors
+  cache_dir: cache/features
+  tr: 1.49
+  sub_steps_per_tr: 3        # ~2.01 Hz phase-locked to TR=1.49s boundaries
+  excluded_start_trs: 6      # Official Codabench rule: first 6 TRs excluded
+  n_parcels: 1134            # 996 Schaefer + 50 Tian Subcortical + 88 Nettekoven Cerebellar
+  subjects: [sub-01, sub-02, sub-03, sub-05, sub-06]
+  chunk_trs: 40              # 40 TRs = 59.6s = 120 neural ticks per BPTT chunk (with recurrent carry!)
+  overlap_trs: 8             # Overlap warmup for evaluation stitching
+
+features:
+  vis_dim: 1024              # V-JEPA-2 / DINOv2 / Slow-R50 projected visual stream
+  aud_dim: 256               # Wav2Vec-BERT-2.0 / Mel-MFCC audio stream
+  motor_dim: 16              # 100% game-agnostic Left-hand / Right-hand physical kinematics
+  action_sem_dim: 384        # OOD-safe all-MiniLM-L6-v2 weighted action descriptions
+  event_sem_dim: 385         # Official all-MiniLM-L6-v2 weighted game events + sum activity
+  lowlevel_dim: 12           # Precomputed luminance/optical_flow/audio_envelope stats + Δ+ surprise
+  per_run_zscore: true       # Neutralize console brightness/loudness domain shift on OOD games
+
+model:
+  d_model: 256
+  n_layers: 3
+  n_heads: 8
+  n_kv_heads: 4
+  mlp_hidden: 640
+  ffn_act: silu
+  use_diff_attn: true
+  use_attn_gate: true
+  attn_gate_rank: 32
+  use_fox: true
+  fox_min_halflife: 1.5      # ~0.75s fast sensory/motor reflex head
+  fox_max_halflife: 120.0    # ~60.0s long-horizon PFC strategic head
+  rope_base: 10000.0
+  dropout: 0.10
+
+  # Flat-Async Multi-Timescale Brain Cells + Morphogenesis
+  n_cells_init: 12           # Starts at 12 coarse functional modules
+  n_cells_max: 32            # Grows via Theorem 1 Zero-Shock Pareto Mitosis
+  slow_cell_frac: 0.25       # ~25% deep-think slow cells (PFC/DMN/Value), ~75% fast reflex
+  t_cycles: 2                # Coupled reflection cycles between timeline & living cells
+
+  # 3-WL Co-Evolving Living Synapse Field (Dynamic Functional Connectivity E_t)
+  use_living_synapses: true
+  synapse_dim: 16
+
+  # Biophysical Causal Double-Gamma HRF Filter Bank
+  hrf_lags_ticks: 36         # 36 ticks ≈ 17.9s causal hemodynamic memory
+  hrf_basis_k: 3             # Canonical + temporal derivative + dispersion derivative
+
+  # Shared + Low-Rank Subject Readout
+  subject_lora_rank: 32
+  use_efference_aux: true    # Neural-time next-action & next-visual prediction (train-only)
+
+  # Structured Modality Dropout (proven critical for OOD generalization)
+  modality_dropout:
+    vis: 0.15
+    aud: 0.15
+    motor: 0.10
+    action_sem: 0.20
+    event_sem: 0.30          # Highest dropout so OOD never depends brittlely on RAM-mined events
+    lowlevel: 0.10
+
+training:
+  seed: 42
+  batch_size: 32
+  epochs: 30
+  lr: 3.0e-4
+  min_lr_ratio: 0.10
+  warmup_ratio: 0.08
+  weight_decay: 0.15         # Strong OOD regularization (Muon on 2D cortex, AdamW elsewhere)
+  use_muon: true
+  muon_scale: 1.0
+  grad_clip: 1.0
+  ema_decay: 0.995
+  amp: true
+
+  # Composite Bio-Aligned Objective
+  loss_pearson_weight: 1.0
+  loss_mse_weight: 0.20
+  loss_fc_weight: 0.10       # Functional connectivity correlation matrix matching
+  loss_efference_weight: 0.15
+
+  # Online Pareto Mitosis (Morphogenesis)
+  morphogenesis_enabled: true
+  morphogenesis_start_epoch: 3
+  morphogenesis_every_epochs: 2
+  morphogenesis_max_splits_per_event: 2

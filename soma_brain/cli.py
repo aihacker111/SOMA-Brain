@@ -1,0 +1,220 @@
+"""Command-line interface for SOMA-Brain v16 (Algonauts Project 2027 Challenge)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import tempfile
+from pathlib import Path
+from typing import Dict
+
+import torch
+
+from .config import ALL_SUBJECTS, load_config
+from .data.dataset import generate_synthetic_algonauts_cache, load_recording_arrays
+from .encoders.extract_features import run_feature_extraction
+from .training.evaluate import pack_codabench_submission, predict_recording_continuous
+from .training.trainer import build_model_from_config, run_ridge_experiment, train_neural_model
+
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    model = build_model_from_config(cfg)
+    report = model.param_budget_report()
+    total = report["total_trainable"]
+    print(f"\n=== SOMA-Brain Parameter Budget Audit ({cfg.model_type}) ===")
+    for k, v in report.items():
+        if k != "total_trainable":
+            print(f"  {k:26s}: {v:>10,d}")
+    print(f"  {'-' * 39}")
+    status = "PASS" if total <= cfg.param_cap else "FAIL"
+    print(f"  {'TOTAL TRAINABLE':26s}: {total:>10,d} / {cfg.param_cap:,d}  [{status}]")
+    if hasattr(model, "cell_bank"):
+        print(
+            f"  Living Cells: K_init={model.cell_bank.n_cells_init} -> K_max={model.cell_bank.n_cells_max} "
+            f"(fixed pool: 0 extra params on Mitosis!)"
+        )
+
+
+def cmd_extract(args: argparse.Namespace) -> None:
+    manifest_path = run_feature_extraction(
+        data_dir=args.data_dir,
+        cache_dir=args.cache_dir,
+        games=args.games,
+        subjects=args.subjects,
+        video_backbone=args.video_backbone,
+        audio_backbone=args.audio_backbone,
+        text_backend=args.text_backend,
+        vis_dim=args.vis_dim,
+        aud_dim=args.aud_dim,
+        sub_steps_per_tr=args.sub_steps_per_tr,
+        device=args.device,
+        extract_batch_size=args.extract_batch_size,
+        max_recordings_per_game=args.max_recordings,
+    )
+    print(f"[extract] Done! Saved feature manifest -> {manifest_path}")
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    train_neural_model(
+        cfg=cfg,
+        cache_dir=args.cache_dir or cfg.data.cache_dir,
+        out_dir=args.out_dir,
+        split_name=args.split,
+        device_str=args.device,
+        epochs_override=args.epochs,
+        batch_size_override=args.batch_size,
+    )
+
+
+def cmd_train_ridge(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    run_ridge_experiment(
+        cfg=cfg,
+        cache_dir=args.cache_dir or cfg.data.cache_dir,
+        out_dir=args.out_dir,
+        split_name=args.split,
+    )
+
+
+def cmd_pack_submission(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
+    model = build_model_from_config(cfg).to(device)
+    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    with open(Path(args.cache_dir) / "manifest.json", "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    test_recs = [r for r in manifest["recordings"] if r["game"] == args.test_game]
+    if not test_recs:
+        raise RuntimeError(f"No cached recordings found for test_game={args.test_game!r} in {args.cache_dir}")
+
+    sub_to_idx = {s: i for i, s in enumerate(cfg.data.subjects)}
+    preds_by_sub: Dict[str, Dict[str, object]] = {}
+    for rec in test_recs:
+        arrs = load_recording_arrays(args.cache_dir, rec, per_run_zscore=cfg.features.per_run_zscore)
+        pred = predict_recording_continuous(
+            model,
+            arrs,
+            subject_idx=sub_to_idx[rec["subject"]],
+            sub_steps_per_tr=cfg.data.sub_steps_per_tr,
+            chunk_trs=cfg.data.chunk_trs,
+            device=device,
+        )
+        preds_by_sub.setdefault(rec["subject"], {})[rec["recording_id"]] = pred
+
+    zip_path = pack_codabench_submission(
+        preds_by_sub=preds_by_sub,  # type: ignore[arg-type]
+        template_tsv_path=args.template_tsv,
+        out_dir=args.out_dir,
+        n_parcels=cfg.data.n_parcels,
+        tag=args.tag,
+    )
+    print(f"[pack-submission] Validated & saved Codabench archive -> {zip_path}")
+
+
+def cmd_smoke_bench(args: argparse.Namespace) -> None:
+    """Run an end-to-end synthetic LOGO-OOD benchmark comparing SOMA-Brain 5M vs Transformer 5M vs Ridge."""
+    root = Path(__file__).resolve().parent.parent
+    soma_cfg = load_config(root / "configs" / "soma_brain_5m.yaml")
+    tx_cfg = load_config(root / "configs" / "baseline_transformer_5m.yaml")
+    ridge_cfg = load_config(root / "configs" / "baseline_ridge.yaml")
+
+    # Compact dims for fast local CPU smoke run while keeping identical model equations
+    with tempfile.TemporaryDirectory(prefix="soma_brain_smoke_") as tmp:
+        tmp_path = Path(tmp)
+        cache_dir = tmp_path / "synth_cache"
+        print("[smoke-bench] Generating realistic multi-timescale synthetic CNeuroMod cache (with OOD Shinobi shift)...")
+        generate_synthetic_algonauts_cache(
+            cache_dir=cache_dir,
+            feat_cfg=soma_cfg.features,
+            n_parcels=soma_cfg.data.n_parcels,
+            sub_steps_per_tr=soma_cfg.data.sub_steps_per_tr,
+        )
+        r_res = run_ridge_experiment(ridge_cfg, cache_dir=cache_dir, out_dir=tmp_path / "ridge", split_name="logo_shinobi")
+        s_res = train_neural_model(
+            soma_cfg,
+            cache_dir=cache_dir,
+            out_dir=tmp_path / "soma",
+            split_name="logo_shinobi",
+            device_str=args.device,
+            epochs_override=args.epochs,
+            batch_size_override=8,
+        )
+        t_res = train_neural_model(
+            tx_cfg,
+            cache_dir=cache_dir,
+            out_dir=tmp_path / "tx",
+            split_name="logo_shinobi",
+            device_str=args.device,
+            epochs_override=args.epochs,
+            batch_size_override=8,
+        )
+        print("\n=== Synthetic LOGO-OOD Head-to-Head Summary (OOD Game = Shinobi) ===")
+        print(f"  PerParcelBandedRidge          : OOD r = {r_res['val_ood_r']:.4f}")
+        print(f"  TRIBETransformer ({t_res['param_budget']['total_trainable']:,d}p) : OOD r = {t_res['best_val_ood_r']:.4f}")
+        print(f"  SOMA-Brain v16   ({s_res['param_budget']['total_trainable']:,d}p) : OOD r = {s_res['best_val_ood_r']:.4f}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SOMA-Brain v16 (<=5M) — Algonauts Project 2027 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Audit exact trainable parameter budget (<=5M)")
+    p_ins.add_argument("--config", type=str, default="configs/soma_brain_5m.yaml")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_ext = sub.add_parser("extract", help="Extract offline frozen multimodal features aligned to 3 ticks/TR")
+    p_ext.add_argument("--data-dir", type=str, default="/Users/tinvo0908/Desktop/algonauts_2027.competitors")
+    p_ext.add_argument("--cache-dir", type=str, default="cache/features")
+    p_ext.add_argument("--games", nargs="+", default=["mario", "mario3", "shinobi", "mariostars"])
+    p_ext.add_argument("--subjects", nargs="+", default=list(ALL_SUBJECTS))
+    p_ext.add_argument("--video-backbone", type=str, default="vjepa2", choices=["vjepa2", "dinov2", "slow_r50", "pixel_stats"])
+    p_ext.add_argument("--audio-backbone", type=str, default="wav2vec2_bert", choices=["wav2vec2_bert", "mfcc_mel"])
+    p_ext.add_argument("--text-backend", type=str, default="minilm", choices=["minilm", "hash"])
+    p_ext.add_argument("--vis-dim", type=int, default=1024)
+    p_ext.add_argument("--aud-dim", type=int, default=256)
+    p_ext.add_argument("--sub-steps-per-tr", type=int, default=3)
+    p_ext.add_argument("--device", type=str, default="cuda")
+    p_ext.add_argument("--extract-batch-size", type=int, default=32)
+    p_ext.add_argument("--max-recordings", type=int, default=0)
+    p_ext.set_defaults(func=cmd_extract)
+
+    p_tr = sub.add_parser("train", help="Train SOMA-Brain v16 or matched Transformer baseline")
+    p_tr.add_argument("--config", type=str, default="configs/soma_brain_5m.yaml")
+    p_tr.add_argument("--cache-dir", type=str, default=None)
+    p_tr.add_argument("--out-dir", type=str, default="runs/soma_brain_logo_shinobi")
+    p_tr.add_argument("--split", type=str, default="logo_shinobi", choices=["logo_shinobi", "logo_mario3", "logo_mario", "full_dev"])
+    p_tr.add_argument("--device", type=str, default="auto")
+    p_tr.add_argument("--epochs", type=int, default=None)
+    p_tr.add_argument("--batch-size", type=int, default=None)
+    p_tr.set_defaults(func=cmd_train)
+
+    p_rg = sub.add_parser("train-ridge", help="Train Per-Parcel Banded Ridge baseline on identical cached features")
+    p_rg.add_argument("--config", type=str, default="configs/baseline_ridge.yaml")
+    p_rg.add_argument("--cache-dir", type=str, default=None)
+    p_rg.add_argument("--out-dir", type=str, default="runs/ridge_logo_shinobi")
+    p_rg.add_argument("--split", type=str, default="logo_shinobi", choices=["logo_shinobi", "logo_mario3", "logo_mario", "full_dev"])
+    p_rg.set_defaults(func=cmd_train_ridge)
+
+    p_pk = sub.add_parser("pack-submission", help="Generate & validate Codabench submission .zip")
+    p_pk.add_argument("--config", type=str, default="configs/soma_brain_5m.yaml")
+    p_pk.add_argument("--checkpoint", type=str, required=True)
+    p_pk.add_argument("--cache-dir", type=str, required=True)
+    p_pk.add_argument("--template-tsv", type=str, default="/Users/tinvo0908/Desktop/algonauts_2027.competitors/mariostars/fmri/submission_template.tsv")
+    p_pk.add_argument("--test-game", type=str, default="mariostars")
+    p_pk.add_argument("--out-dir", type=str, default="submissions")
+    p_pk.add_argument("--tag", type=str, default="soma_brain_5m")
+    p_pk.add_argument("--device", type=str, default="auto")
+    p_pk.set_defaults(func=cmd_pack_submission)
+
+    p_sm = sub.add_parser("smoke-bench", help="Run synthetic LOGO-OOD smoke benchmark (Ridge vs Transformer vs SOMA)")
+    p_sm.add_argument("--device", type=str, default="cpu")
+    p_sm.add_argument("--epochs", type=int, default=3)
+    p_sm.set_defaults(func=cmd_smoke_bench)
+
+    args = parser.parse_args()
+    args.func(args)

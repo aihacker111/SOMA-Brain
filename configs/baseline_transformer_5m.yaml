@@ -1,0 +1,60 @@
+# Matched-Parameter Plain Transformer Baseline (<= 5,000,000 params) — TRIBE-style Fair Ablation
+model_type: transformer_baseline
+param_cap: 5000000
+
+data:
+  data_dir: /Users/tinvo0908/Desktop/algonauts_2027.competitors
+  cache_dir: cache/features
+  tr: 1.49
+  sub_steps_per_tr: 3
+  excluded_start_trs: 6
+  n_parcels: 1134
+  subjects: [sub-01, sub-02, sub-03, sub-05, sub-06]
+  chunk_trs: 40
+  overlap_trs: 8
+
+features:
+  vis_dim: 1024
+  aud_dim: 256
+  motor_dim: 16
+  action_sem_dim: 384
+  event_sem_dim: 385
+  lowlevel_dim: 12
+  per_run_zscore: true
+
+model:
+  d_model: 256
+  n_layers: 4                # Matched to ~4.1M total trainable params vs SOMA-Brain v16!
+  n_heads: 8
+  n_kv_heads: 4
+  mlp_hidden: 640
+  rope_base: 10000.0
+  dropout: 0.10
+  hrf_lags_ticks: 36
+  hrf_basis_k: 3
+  subject_lora_rank: 32
+  modality_dropout:
+    vis: 0.15
+    aud: 0.15
+    motor: 0.10
+    action_sem: 0.20
+    event_sem: 0.30
+    lowlevel: 0.10
+
+training:
+  seed: 42
+  batch_size: 16
+  epochs: 30
+  lr: 3.0e-4
+  min_lr_ratio: 0.10
+  warmup_ratio: 0.08
+  weight_decay: 0.10
+  use_muon: false
+  grad_clip: 1.0
+  ema_decay: 0.995
+  amp: true
+  loss_pearson_weight: 1.0
+  loss_mse_weight: 0.20
+  loss_fc_weight: 0.0
+  loss_efference_weight: 0.0
+  morphogenesis_enabled: false
