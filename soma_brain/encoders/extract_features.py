@@ -214,6 +214,7 @@ def extract_motor_and_semantic_subticks(
     sub_steps_per_tr: int = 3,
     tr: float = TR_SECONDS,
     sampling_rate: int = 100,
+    events_cache: Optional[Dict[str, Tuple[pd.DataFrame, pd.Series]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute `(motor [L, 16], action_sem [L, 384], event_sem [L, 385])` at `sub_steps_per_tr` per TR.
 
@@ -230,8 +231,14 @@ def extract_motor_and_semantic_subticks(
     duration = max(float(recording["duration"]), 1e-3)
     n_samples = max(1, int(np.ceil(duration * sampling_rate)))
 
-    df = pd.read_csv(recording["events_file"], sep="\t")
-    video_of_row = df["stim_file"].ffill().map(lambda s: Path(str(s)).stem)
+    ef_path = recording["events_file"]
+    if events_cache is not None and ef_path in events_cache:
+        df, video_of_row = events_cache[ef_path]
+    else:
+        df = pd.read_csv(ef_path, sep="\t")
+        video_of_row = df["stim_file"].ffill().map(lambda s: Path(str(s)).stem)
+        if events_cache is not None:
+            events_cache[ef_path] = (df, video_of_row)
     sub_df = df[video_of_row == recording["recording_id"]]
 
     act_col = {lbl: i for i, lbl in enumerate(action_types)}
@@ -505,8 +512,13 @@ class VideoFeatureExtractor:
         container = av.open(str(video_path))
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
+        # Subsample during decode to ~12 fps (5x faster CPU decode + retinotopy on 60fps retro videos, OOD FPS-safe!)
+        fps_est = float(stream.average_rate) if stream.average_rate is not None else 60.0
+        frame_stride = max(1, int(round(fps_est / 12.0)))
         frames, times = [], []
-        for frame in container.decode(video=0):
+        for f_idx, frame in enumerate(container.decode(video=0)):
+            if (f_idx % frame_stride) != 0:
+                continue
             frames.append(frame.to_ndarray(format="rgb24"))
             times.append(float(frame.pts * stream.time_base))
         container.close()
@@ -542,33 +554,83 @@ class VideoFeatureExtractor:
                 raw_feats.append(np.concatenate([grid_m, grid_d], axis=0))
             return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
 
+        if self.backbone == "vjepa2":
+            # TURBO TEMPORAL SLICING: pack 8 consecutive ticks (~4.0s) into ONE 16-frame V-JEPA-2 clip!
+            # Tubelet size = 2 -> exact T_tube = 8 temporal slices (1 per sub-tick), GPU-resized directly (5-8x faster
+            # AND gives V-JEPA-2 continuous 4-second motion context instead of isolated 0.5s snippets!).
+            ticks_per_clip = 8
+            img_size = int(getattr(getattr(self.model, "config", None), "crop_size", 256))
+            patch_size = int(getattr(getattr(self.model, "config", None), "patch_size", 16))
+            n_spatial = (img_size // patch_size) ** 2
+            im_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 1, 3, 1, 1)
+            im_std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 1, 3, 1, 1)
+
+            clip_tensors: List[torch.Tensor] = []
+            clip_valid_lens: List[int] = []
+            for c0 in range(0, n_ticks, ticks_per_clip):
+                c_ticks = tick_chunks[c0 : c0 + ticks_per_clip]
+                valid_k = len(c_ticks)
+                # Pick 2 frames per tick (early + late within each ~0.5s tick -> exact 1 tubelet per tick!)
+                picked = []
+                for ch in c_ticks:
+                    picked.append(ch[0])
+                    picked.append(ch[-1])
+                while len(picked) < ticks_per_clip * 2:
+                    picked.append(picked[-1])
+                # (16, H, W, 3) -> GPU tensor (16, 3, H, W)
+                clip_np = np.stack(picked, axis=0)
+                clip_tensors.append(torch.from_numpy(clip_np))
+                clip_valid_lens.append(valid_k)
+
+            clip_bs = max(1, self.batch_size // 2)  # 16 clips x 16 frames = 128 ticks per GPU forward!
+            for b0 in range(0, len(clip_tensors), clip_bs):
+                b_clips = torch.stack(clip_tensors[b0 : b0 + clip_bs], dim=0).to(self.device, non_blocking=True)
+                b_n, t_f, h0, w0, _ = b_clips.shape
+                # Fast GPU resize + normalize directly to (B, T, 3, 256, 256)
+                x = b_clips.permute(0, 1, 4, 2, 3).reshape(b_n * t_f, 3, h0, w0).float() / 255.0
+                if h0 != img_size or w0 != img_size:
+                    x = torch.nn.functional.interpolate(x, size=(img_size, img_size), mode="bilinear", align_corners=False)
+                x = x.reshape(b_n, t_f, 3, img_size, img_size)
+                x = ((x - im_mean) / im_std).to(torch.bfloat16 if dev_type == "cuda" else torch.float32)
+
+                with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                    out = self.model(pixel_values_videos=x, output_hidden_states=True)
+                    hs = out.hidden_states
+                    h_mid = hs[len(hs) // 2].float()
+                    h_late = hs[-1].float()
+                    h_mix = 0.5 * h_mid + 0.5 * h_late  # (B, T_tube * n_spatial, D)
+                    t_tube = h_mix.shape[1] // n_spatial
+                    if t_tube * n_spatial == h_mix.shape[1] and t_tube == ticks_per_clip:
+                        tick_vecs = h_mix.reshape(b_n, t_tube, n_spatial, -1).mean(dim=2).cpu().numpy()
+                    else:
+                        # Safe fallback if custom model_id uses a different tubelet_size
+                        pooled = h_mix.mean(dim=1, keepdim=True).expand(b_n, ticks_per_clip, -1).cpu().numpy()
+                        tick_vecs = pooled
+                for bi, vk in enumerate(clip_valid_lens[b0 : b0 + clip_bs]):
+                    raw_feats.extend(tick_vecs[bi, :vk])
+
+            return self._project_dim(np.asarray(raw_feats, dtype=np.float32)), retino_arr
+
         bs = self.batch_size
         for b0 in range(0, n_ticks, bs):
             batch_chunks = tick_chunks[b0 : b0 + bs]
             if self.backbone in ("dinov3", "dinov2"):
-                # 2 keyframes per ~0.5s tick -> batched multi-layer early/mid/late CLS representations
-                imgs = []
-                for ch in batch_chunks:
-                    imgs.append(ch[0])
-                    imgs.append(ch[-1])
-                inputs = self.processor(images=imgs, return_tensors="pt").to(self.device)
+                # GPU fast resize (2 keyframes per tick -> batched multi-layer CLS)
+                img_size = 224
+                im_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
+                im_std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
+                imgs_np = np.stack([f for ch in batch_chunks for f in (ch[0], ch[-1])], axis=0)
+                x = torch.from_numpy(imgs_np).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
+                if x.shape[-2] != img_size or x.shape[-1] != img_size:
+                    x = torch.nn.functional.interpolate(x, size=(img_size, img_size), mode="bilinear", align_corners=False)
+                x = ((x - im_mean) / im_std).to(torch.bfloat16 if dev_type == "cuda" else torch.float32)
                 with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
-                    out = self.model(**inputs, output_hidden_states=True)
+                    out = self.model(pixel_values=x, output_hidden_states=True)
                     hs = out.hidden_states
                     f_early = hs[len(hs) // 3][:, 0].float()
                     f_mid = hs[(2 * len(hs)) // 3][:, 0].float()
                     f_late = hs[-1][:, 0].float()
                     feats = (0.33 * f_early + 0.33 * f_mid + 0.34 * f_late).reshape(len(batch_chunks), 2, -1).mean(dim=1)
-                raw_feats.extend(feats.cpu().numpy())
-            elif self.backbone == "vjepa2":
-                clips = [list(ch[np.linspace(0, len(ch) - 1, 8, dtype=int)]) for ch in batch_chunks]
-                inputs = self.processor(videos=clips, return_tensors="pt").to(self.device)
-                with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
-                    out = self.model(**inputs, output_hidden_states=True)
-                    hs = out.hidden_states
-                    f_mid = hs[len(hs) // 2].float().mean(dim=1)
-                    f_late = hs[-1].float().mean(dim=1)
-                    feats = 0.5 * f_mid + 0.5 * f_late
                 raw_feats.extend(feats.cpu().numpy())
             elif self.backbone == "slow_r50":
                 mean = torch.tensor([0.45, 0.45, 0.45]).view(1, 3, 1, 1, 1)
@@ -690,7 +752,54 @@ class AudioFeatureExtractor:
         wav = np.concatenate(samples, axis=0).astype(np.float32)
 
         raw_feats: List[np.ndarray] = []
-        if self.backbone in ("wav2vec2_bert", "ast", "clap") and self.model is not None:
+        if self.backbone == "ast" and self.model is not None:
+            # TURBO AST WINDOWING: AST natively encodes 10.24s (1024 mel frames -> 12 freq x 101 time patches)!
+            # Instead of padding every 0.5s tick to 10.24s (20x wasted compute!), feed 20 ticks (~9.93s) at once
+            # and slice the exact 101-step temporal patch axis back into each of the 20 sub-ticks -> 20x FASTER!
+            import torch
+
+            dev_type = "cuda" if "cuda" in self.device else "cpu"
+            ticks_per_win = 20  # 20 * 0.4967s = 9.93s fits cleanly inside AST's 10.24s window!
+            win_dur_s = 10.24
+            win_wavs: List[np.ndarray] = []
+            win_valid_k: List[int] = []
+            for w0 in range(0, n_ticks, ticks_per_win):
+                vk = min(ticks_per_win, n_ticks - w0)
+                s = max(0, int((t0 + w0 * dt) * sr))
+                e = min(wav.size, int((t0 + (w0 + vk) * dt) * sr))
+                seg = wav[s:e] if e > s else np.zeros(int(0.5 * sr), dtype=np.float32)
+                if seg.size < 400:
+                    seg = np.pad(seg, (0, 400 - seg.size))
+                win_wavs.append(seg)
+                win_valid_k.append(vk)
+
+            win_bs = max(1, self.batch_size // 2)
+            for b0 in range(0, len(win_wavs), win_bs):
+                batch_wavs = win_wavs[b0 : b0 + win_bs]
+                inputs = self.processor(batch_wavs, sampling_rate=sr, return_tensors="pt").to(self.device)
+                with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                    out = self.model(**inputs, output_hidden_states=True)
+                    hs = out.hidden_states
+                    h_mix = 0.5 * hs[len(hs) // 2].float() + 0.5 * hs[-1].float()  # (B, 2 + 12*101, 768)
+                    patches = h_mix[:, 2:, :]
+                    b_n, n_p, d_h = patches.shape
+                    if n_p == 12 * 101:
+                        # Average over 12 frequency patches -> (B, 101_time, 768) covering 0..10.24s
+                        t_grid = patches.reshape(b_n, 12, 101, d_h).mean(dim=1).cpu().numpy()
+                    else:
+                        n_t = max(1, n_p // 12)
+                        t_grid = patches[:, : 12 * n_t, :].reshape(b_n, 12, n_t, d_h).mean(dim=1).cpu().numpy()
+                n_t_cols = t_grid.shape[1]
+                for bi, vk in enumerate(win_valid_k[b0 : b0 + win_bs]):
+                    for k_i in range(vk):
+                        c_s = int(np.floor((k_i * dt / win_dur_s) * n_t_cols))
+                        c_e = max(c_s + 1, int(np.ceil(((k_i + 1) * dt / win_dur_s) * n_t_cols)))
+                        c_s = min(c_s, n_t_cols - 1)
+                        c_e = min(c_e, n_t_cols)
+                        raw_feats.append(t_grid[bi, c_s:c_e].mean(axis=0))
+            return self._project_dim(np.asarray(raw_feats, dtype=np.float32))
+
+        if self.backbone in ("wav2vec2_bert", "clap") and self.model is not None:
             import torch
 
             dev_type = "cuda" if "cuda" in self.device else "cpu"
@@ -711,12 +820,6 @@ class AudioFeatureExtractor:
                     with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
                         out = self.model(**inputs)
                         feats = out.pooler_output.float()
-                elif self.backbone == "ast":
-                    inputs = self.processor(batch_segs, sampling_rate=sr, return_tensors="pt").to(self.device)
-                    with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
-                        out = self.model(**inputs, output_hidden_states=True)
-                        hs = out.hidden_states
-                        feats = 0.5 * hs[len(hs) // 2].float().mean(dim=1) + 0.5 * hs[-1].float().mean(dim=1)
                 else:
                     inputs = self.processor(batch_segs, sampling_rate=sr, return_tensors="pt", padding=True).to(self.device)
                     with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
@@ -800,6 +903,7 @@ def run_feature_extraction(
         model_id=audio_model_id,
     )
 
+    events_cache: Dict[str, Tuple[pd.DataFrame, pd.Series]] = {}
     manifest: List[Dict[str, Any]] = []
     for game in games:
         for sub in subjects:
@@ -851,7 +955,14 @@ def run_feature_extraction(
                     )
                     aud = aud_ext.extract_recording(rec["video_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr)
                     motor, action_sem, event_sem = extract_motor_and_semantic_subticks(
-                        rec, action_types, action_phi, event_types, event_phi, sub_steps_per_tr=sub_steps_per_tr, tr=tr
+                        rec,
+                        action_types,
+                        action_phi,
+                        event_types,
+                        event_phi,
+                        sub_steps_per_tr=sub_steps_per_tr,
+                        tr=tr,
+                        events_cache=events_cache,
                     )
                     ll_official = extract_lowlevel_subticks(
                         rec["lowlevel_path"], rec, sub_steps_per_tr=sub_steps_per_tr, tr=tr
