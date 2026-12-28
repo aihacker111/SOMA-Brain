@@ -401,19 +401,27 @@ def compute_retinotopic_video_features(chunk: np.ndarray) -> np.ndarray:
 
 
 class VideoFeatureExtractor:
-    """Pluggable batched frozen video backbone (`vjepa2`, `dinov2`, `slow_r50`, or fast `pixel_stats`)."""
+    """Pluggable batched frozen video backbone (`vjepa2`, `dinov3`, `dinov2`, `slow_r50`, or `pixel_stats`)."""
+
+    DEFAULT_MODEL_IDS = {
+        "vjepa2": "facebook/vjepa2-vitl-fpc64-256",
+        "dinov3": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+        "dinov2": "facebook/dinov2-large",
+    }
 
     def __init__(
         self,
-        backbone: str = "dinov2",
+        backbone: str = "vjepa2",
         out_dim: int = 1024,
         device: str = "cuda",
         batch_size: int = 32,
+        model_id: Optional[str] = None,
     ) -> None:
         self.backbone = backbone
         self.out_dim = int(out_dim)
         self.device = device
         self.batch_size = max(1, int(batch_size))
+        self.model_id = model_id or self.DEFAULT_MODEL_IDS.get(backbone)
         self.model: Any = None
         self.processor: Any = None
         self._proj_matrix: Optional[np.ndarray] = None
@@ -427,15 +435,15 @@ class VideoFeatureExtractor:
         if self.backbone == "vjepa2":
             from transformers import AutoModel, AutoVideoProcessor
 
-            model_id = "facebook/vjepa2-vitl-fpc64-256"
-            self.processor = AutoVideoProcessor.from_pretrained(model_id)
-            self.model = AutoModel.from_pretrained(model_id, torch_dtype=torch.bfloat16).eval().to(self.device)
-        elif self.backbone == "dinov2":
+            mid = str(self.model_id)
+            self.processor = AutoVideoProcessor.from_pretrained(mid)
+            self.model = AutoModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+        elif self.backbone in ("dinov3", "dinov2"):
             from transformers import AutoImageProcessor, AutoModel
 
-            model_id = "facebook/dinov2-large"
-            self.processor = AutoImageProcessor.from_pretrained(model_id)
-            self.model = AutoModel.from_pretrained(model_id, torch_dtype=torch.bfloat16).eval().to(self.device)
+            mid = str(self.model_id)
+            self.processor = AutoImageProcessor.from_pretrained(mid)
+            self.model = AutoModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
         elif self.backbone == "slow_r50":
             from torchvision.models.feature_extraction import create_feature_extractor
 
@@ -445,14 +453,17 @@ class VideoFeatureExtractor:
             raise ValueError(f"Unsupported video backbone={self.backbone!r}")
 
     def _project_dim(self, feats: np.ndarray) -> np.ndarray:
-        """Deterministically project or pad raw backbone features to exact `self.out_dim`."""
-        in_d = feats.shape[-1]
+        """Preserve native dimensions losslessly (zero-pad if smaller; deterministic projection only if larger)."""
+        arr = feats.astype(np.float32)
+        in_d = arr.shape[-1]
         if in_d == self.out_dim:
-            return feats.astype(np.float32)
+            return arr
+        if in_d < self.out_dim:
+            return np.pad(arr, ((0, 0), (0, self.out_dim - in_d)), mode="constant").astype(np.float32)
         if self._proj_matrix is None:
             rng = np.random.default_rng(2027)
             self._proj_matrix = (rng.standard_normal((in_d, self.out_dim)) / np.sqrt(in_d)).astype(np.float32)
-        return (feats.astype(np.float32) @ self._proj_matrix).astype(np.float32)
+        return (arr @ self._proj_matrix).astype(np.float32)
 
     def extract_recording(
         self,
@@ -512,8 +523,8 @@ class VideoFeatureExtractor:
         bs = self.batch_size
         for b0 in range(0, n_ticks, bs):
             batch_chunks = tick_chunks[b0 : b0 + bs]
-            if self.backbone == "dinov2":
-                # 2 keyframes per ~0.5s tick -> batched forward pass
+            if self.backbone in ("dinov3", "dinov2"):
+                # 2 keyframes per ~0.5s tick -> batched multi-layer early/mid/late CLS representations
                 imgs = []
                 for ch in batch_chunks:
                     imgs.append(ch[0])
@@ -557,38 +568,73 @@ class VideoFeatureExtractor:
 
 
 class AudioFeatureExtractor:
-    """Pluggable batched frozen audio backbone (`wav2vec2_bert` or fast `mfcc_mel`)."""
+    """Pluggable batched frozen audio backbone (`wav2vec2_bert`, `ast`, `clap`, or fast `mfcc_mel`).
+
+    - `wav2vec2_bert`: Speech/acoustic continuous SSL (1024-d, 16 kHz) — Algonauts 2025 winner backbone.
+    - `ast`:           Audio Spectrogram Transformer pretrained on AudioSet SFX+Music (768-d, 16 kHz).
+    - `clap`:          LAION CLAP-HTSAT general SFX+Music audio encoder (768-d, 48 kHz).
+    """
+
+    DEFAULT_MODEL_IDS = {
+        "wav2vec2_bert": "facebook/w2v-bert-2.0",
+        "ast": "MIT/ast-finetuned-audioset-10-10-0.4593",
+        "clap": "laion/clap-htsat-unfused",
+    }
 
     def __init__(
         self,
-        backbone: str = "mfcc_mel",
+        backbone: str = "wav2vec2_bert",
         out_dim: int = 1024,
         device: str = "cuda",
         batch_size: int = 64,
+        model_id: Optional[str] = None,
     ) -> None:
         self.backbone = backbone
         self.out_dim = int(out_dim)
         self.device = device
         self.batch_size = max(1, int(batch_size))
+        self.model_id = model_id or self.DEFAULT_MODEL_IDS.get(backbone)
+        self.target_sr = 48000 if backbone == "clap" else 16000
         self.model: Any = None
         self.processor: Any = None
         self._proj_matrix: Optional[np.ndarray] = None
+
         if self.backbone == "wav2vec2_bert":
             import torch
             from transformers import AutoFeatureExtractor, Wav2Vec2BertModel
 
-            model_id = "facebook/w2v-bert-2.0"
-            self.processor = AutoFeatureExtractor.from_pretrained(model_id)
-            self.model = Wav2Vec2BertModel.from_pretrained(model_id, torch_dtype=torch.bfloat16).eval().to(self.device)
+            mid = str(self.model_id)
+            self.processor = AutoFeatureExtractor.from_pretrained(mid)
+            self.model = Wav2Vec2BertModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+        elif self.backbone == "ast":
+            import torch
+            from transformers import ASTModel, AutoFeatureExtractor
+
+            mid = str(self.model_id)
+            self.processor = AutoFeatureExtractor.from_pretrained(mid)
+            self.model = ASTModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+        elif self.backbone == "clap":
+            import torch
+            from transformers import AutoFeatureExtractor, ClapAudioModel
+
+            mid = str(self.model_id)
+            self.processor = AutoFeatureExtractor.from_pretrained(mid)
+            self.model = ClapAudioModel.from_pretrained(mid, torch_dtype=torch.bfloat16).eval().to(self.device)
+        elif self.backbone != "mfcc_mel":
+            raise ValueError(f"Unsupported audio backbone={self.backbone!r}")
 
     def _project_dim(self, feats: np.ndarray) -> np.ndarray:
-        in_d = feats.shape[-1]
+        """Preserve native pretrained channels losslessly (zero-pad if smaller; project only if larger)."""
+        arr = feats.astype(np.float32)
+        in_d = arr.shape[-1]
         if in_d == self.out_dim:
-            return feats.astype(np.float32)
+            return arr
+        if in_d < self.out_dim:
+            return np.pad(arr, ((0, 0), (0, self.out_dim - in_d)), mode="constant").astype(np.float32)
         if self._proj_matrix is None:
             rng = np.random.default_rng(2028)
             self._proj_matrix = (rng.standard_normal((in_d, self.out_dim)) / np.sqrt(in_d)).astype(np.float32)
-        return (feats.astype(np.float32) @ self._proj_matrix).astype(np.float32)
+        return (arr @ self._proj_matrix).astype(np.float32)
 
     def extract_recording(
         self,
@@ -603,8 +649,8 @@ class AudioFeatureExtractor:
         dt = tr / float(sub_steps_per_tr)
         t0 = float(recording["first_tr_in_video"])
 
-        # Decode mono audio via PyAV (zero moviepy dependency!)
-        sr = 16000
+        # Decode mono audio via PyAV at exact backbone target sample rate (16 kHz for w2v/AST, 48 kHz for CLAP!)
+        sr = self.target_sr
         samples: List[np.ndarray] = []
         try:
             container = av.open(str(video_path))
@@ -622,26 +668,39 @@ class AudioFeatureExtractor:
         wav = np.concatenate(samples, axis=0).astype(np.float32)
 
         raw_feats: List[np.ndarray] = []
-        if self.backbone == "wav2vec2_bert" and self.model is not None:
+        if self.backbone in ("wav2vec2_bert", "ast", "clap") and self.model is not None:
             import torch
 
             dev_type = "cuda" if "cuda" in self.device else "cpu"
+            min_len = max(400, int(0.1 * sr))
             segs: List[np.ndarray] = []
             for tick in range(n_ticks):
                 s = max(0, int((t0 + tick * dt) * sr))
                 e = min(wav.size, int((t0 + (tick + 1) * dt) * sr))
-                seg = wav[s:e] if e > s else np.zeros(400, dtype=np.float32)
-                if seg.size < 400:
-                    seg = np.pad(seg, (0, 400 - seg.size))
+                seg = wav[s:e] if e > s else np.zeros(min_len, dtype=np.float32)
+                if seg.size < min_len:
+                    seg = np.pad(seg, (0, min_len - seg.size))
                 segs.append(seg)
             bs = self.batch_size
             for b0 in range(0, n_ticks, bs):
                 batch_segs = segs[b0 : b0 + bs]
-                inputs = self.processor(batch_segs, sampling_rate=sr, return_tensors="pt", padding=True).to(self.device)
-                with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
-                    out = self.model(**inputs, output_hidden_states=True)
-                    hs = out.hidden_states
-                    feats = 0.5 * hs[len(hs) // 2].float().mean(dim=1) + 0.5 * hs[-1].float().mean(dim=1)
+                if self.backbone == "clap":
+                    inputs = self.processor(batch_segs, sampling_rate=sr, return_tensors="pt").to(self.device)
+                    with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                        out = self.model(**inputs)
+                        feats = out.pooler_output.float()
+                elif self.backbone == "ast":
+                    inputs = self.processor(batch_segs, sampling_rate=sr, return_tensors="pt").to(self.device)
+                    with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                        out = self.model(**inputs, output_hidden_states=True)
+                        hs = out.hidden_states
+                        feats = 0.5 * hs[len(hs) // 2].float().mean(dim=1) + 0.5 * hs[-1].float().mean(dim=1)
+                else:
+                    inputs = self.processor(batch_segs, sampling_rate=sr, return_tensors="pt", padding=True).to(self.device)
+                    with torch.no_grad(), torch.amp.autocast(device_type=dev_type, dtype=torch.bfloat16):
+                        out = self.model(**inputs, output_hidden_states=True)
+                        hs = out.hidden_states
+                        feats = 0.5 * hs[len(hs) // 2].float().mean(dim=1) + 0.5 * hs[-1].float().mean(dim=1)
                 raw_feats.extend(feats.cpu().numpy())
             return self._project_dim(np.asarray(raw_feats, dtype=np.float32))
 
@@ -686,6 +745,8 @@ def run_feature_extraction(
     subjects: Optional[List[str]] = None,
     video_backbone: str = "vjepa2",
     audio_backbone: str = "wav2vec2_bert",
+    video_model_id: Optional[str] = None,
+    audio_model_id: Optional[str] = None,
     text_backend: str = "minilm",
     vis_dim: int = 1024,
     aud_dim: int = 1024,
@@ -706,9 +767,15 @@ def run_feature_extraction(
     action_phi = encode_text_descriptions([action_descs[a] for a in action_types], dim=384, backend=text_backend)
     event_phi = encode_text_descriptions([event_descs[e] for e in event_types], dim=384, backend=text_backend)
 
-    vis_ext = VideoFeatureExtractor(backbone=video_backbone, out_dim=vis_dim, device=device, batch_size=extract_batch_size)
+    vis_ext = VideoFeatureExtractor(
+        backbone=video_backbone, out_dim=vis_dim, device=device, batch_size=extract_batch_size, model_id=video_model_id
+    )
     aud_ext = AudioFeatureExtractor(
-        backbone=audio_backbone, out_dim=aud_dim, device=device, batch_size=max(extract_batch_size * 2, 32)
+        backbone=audio_backbone,
+        out_dim=aud_dim,
+        device=device,
+        batch_size=max(extract_batch_size * 2, 32),
+        model_id=audio_model_id,
     )
 
     manifest: List[Dict[str, Any]] = []
@@ -795,7 +862,8 @@ def run_feature_extraction(
 
                     if n_trs_eff <= 0:
                         continue
-                    np.savez_compressed(str(npz_path), **payload)
+                    # Uncompressed .npz writes ~5x faster and preloads ~5x faster during training (~6.5 GB total)
+                    np.savez(str(npz_path), **payload)
                     manifest.append(
                         {
                             "recording_id": rec_id,

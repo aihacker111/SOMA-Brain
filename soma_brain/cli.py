@@ -48,6 +48,8 @@ def cmd_extract(args: argparse.Namespace) -> None:
         subjects=args.subjects,
         video_backbone=args.video_backbone,
         audio_backbone=args.audio_backbone,
+        video_model_id=args.video_model_id,
+        audio_model_id=args.audio_model_id,
         text_backend=args.text_backend,
         vis_dim=args.vis_dim,
         aud_dim=args.aud_dim,
@@ -233,8 +235,14 @@ def main() -> None:
     p_ext.add_argument("--cache-dir", type=str, default="cache/features")
     p_ext.add_argument("--games", nargs="+", default=["mario", "mario3", "shinobi", "mariostars"])
     p_ext.add_argument("--subjects", nargs="+", default=list(ALL_SUBJECTS))
-    p_ext.add_argument("--video-backbone", type=str, default="vjepa2", choices=["vjepa2", "dinov2", "slow_r50", "pixel_stats"])
-    p_ext.add_argument("--audio-backbone", type=str, default="wav2vec2_bert", choices=["wav2vec2_bert", "mfcc_mel"])
+    p_ext.add_argument(
+        "--video-backbone", type=str, default="vjepa2", choices=["vjepa2", "dinov3", "dinov2", "slow_r50", "pixel_stats"]
+    )
+    p_ext.add_argument(
+        "--audio-backbone", type=str, default="wav2vec2_bert", choices=["wav2vec2_bert", "ast", "clap", "mfcc_mel"]
+    )
+    p_ext.add_argument("--video-model-id", type=str, default=None, help="Optional HF model ID override (e.g. dinov3-vith16plus)")
+    p_ext.add_argument("--audio-model-id", type=str, default=None, help="Optional HF audio model ID override")
     p_ext.add_argument("--text-backend", type=str, default="minilm", choices=["minilm", "hash"])
     p_ext.add_argument("--vis-dim", type=int, default=1024)
     p_ext.add_argument("--aud-dim", type=int, default=1024)
